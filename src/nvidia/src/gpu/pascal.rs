@@ -16,9 +16,16 @@
 
 use crate::gpu::MmioAccess;
 
+pub mod falcon;
 pub mod instance;
 pub mod pramin;
 
+#[cfg(test)]
+mod falcon_tests;
+#[cfg(test)]
+#[rustfmt::skip]
+#[allow(clippy::type_complexity)]
+mod falcon_vectors;
 #[cfg(test)]
 mod instance_tests;
 #[cfg(test)]
