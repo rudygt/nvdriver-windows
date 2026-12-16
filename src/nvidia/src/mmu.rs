@@ -15,6 +15,12 @@ pub mod wddm;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;
 
+pub mod vram;
+#[cfg(test)]
+#[rustfmt::skip]
+#[allow(clippy::type_complexity)]
+mod vram_vectors;
+
 /// BAR0 PRI MMU TLB invalidation registers (`NV_PFB_PRI_MMU_INVALIDATE_PDB` / `_INVALIDATE`).
 pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
 pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;

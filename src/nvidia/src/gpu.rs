@@ -24,6 +24,7 @@ pub mod nvlink;
 pub mod ofa_nvjpg;
 pub mod pci_cfg;
 pub mod pci_inventory;
+pub mod pascal;
 pub mod pre_gsp;
 pub mod rc_watchdog;
 pub mod registers;

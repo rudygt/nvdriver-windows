@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod hardware;
 pub mod mmu;
 pub mod paging;
+pub mod platform;
 pub mod rmapi;
 pub mod scheduler;
 pub mod segments;
