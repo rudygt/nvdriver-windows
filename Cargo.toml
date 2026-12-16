@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["src/common/abi", "src/nvidia"]
-exclude = ["kernel-wddm", "tools/live_wire_probe"]
+exclude = ["kernel-wddm", "tools/live_wire_probe", "tools/pascal_vectors"]
 
 [workspace.package]
 edition = "2024"
