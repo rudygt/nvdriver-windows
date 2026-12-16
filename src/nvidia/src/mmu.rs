@@ -15,6 +15,12 @@ pub mod wddm;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;
 
+pub mod pascal_v2;
+#[cfg(test)]
+#[rustfmt::skip]
+#[allow(clippy::type_complexity)]
+mod pascal_v2_vectors;
+pub mod ramin;
 pub mod vram;
 #[cfg(test)]
 #[rustfmt::skip]
