@@ -5,6 +5,7 @@ use super::pramin::{check_image, read_snapshot, write_image, Aperture, PraminLoc
 use super::pramin_vectors::APERTURE;
 use super::replay::{assert_trace, Fake, Fixture, Op};
 use super::Error;
+use crate::gpu::MmioAccess;
 use std::vec;
 use std::vec::Vec;
 
@@ -167,5 +168,45 @@ fn shared_aperture_takes_the_lock_per_transaction() {
     }
     assert!(!lock.held);
     assert_eq!(lock.acquired, 3);
+    assert_eq!(fake.reg(0x1700), 0x12);
+}
+
+#[test]
+fn raw_io_access_drops_the_cached_window() {
+    // Exclusive: a selector moved through `io()` is selected again before the next access.
+    let fake = Fake::new(&Fixture {
+        init: &[(0x1700, 0x12)],
+        scripts: &[],
+    });
+    let mut io = fake.clone();
+    let mut lock = CountingLock::default();
+    {
+        let mut ap = Aperture::open(&mut io, &mut lock).unwrap();
+        ap.read(0x1_0000).unwrap();
+        ap.io().write32(0x1700, 2);
+        ap.write(0x1_0004, 0xabcd).unwrap();
+        assert_eq!(fake.reg(0x1700), 1);
+        ap.close().unwrap();
+    }
+    assert_eq!(fake.reg(0x1700), 0x12);
+    // The same inside one shared transaction.
+    let fake = Fake::new(&Fixture {
+        init: &[(0x1700, 0x12)],
+        scripts: &[],
+    });
+    let mut io = fake.clone();
+    let mut lock = CountingLock::default();
+    {
+        let mut ap = Aperture::open_shared(&mut io, &mut lock);
+        ap.with_pramin(|inner| {
+            inner.read(0x1_0000)?;
+            inner.io().write32(0x1700, 2);
+            inner.write(0x1_0004, 0xabcd)?;
+            assert_eq!(fake.reg(0x1700), 1);
+            Ok(())
+        })
+        .unwrap();
+        ap.close().unwrap();
+    }
     assert_eq!(fake.reg(0x1700), 0x12);
 }

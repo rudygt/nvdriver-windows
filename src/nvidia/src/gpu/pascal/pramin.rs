@@ -98,7 +98,11 @@ impl<'a, M: MmioAccess, L: PraminLock> Aperture<'a, M, L> {
     }
 
     /// Register access outside the window (BAR0 registers) while the aperture is open.
+    ///
+    /// The caller may move [`PRAMIN_WINDOW`] through it, so the cached selector is dropped and
+    /// the next VRAM access selects its window again.
     pub fn io(&mut self) -> &mut M {
+        self.window = None;
         self.io
     }
 
