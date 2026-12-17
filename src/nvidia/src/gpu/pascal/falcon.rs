@@ -17,7 +17,8 @@
 //! - [`stage_falcon_bootloader`] takes the bootloader, its IMEM tag and the DMEM descriptor
 //!   bytes instead of the Linux `AcrFirmware` (which composes the descriptor; that is PR-3
 //!   work). A descriptor over 0x54 bytes is refused before any write; Linux would have
-//!   panicked on its fixed 0x54-byte buffer.
+//!   panicked on its fixed 0x54-byte buffer. A descriptor that is not whole 32-bit words is
+//!   refused too (Linux always stages 0x54 bytes), since DMEM PIO moves only whole words.
 //!
 //! These run polled at `PASSIVE_LEVEL` in StartDevice; nothing here waits on an interrupt.
 #![forbid(unsafe_code)]
@@ -161,7 +162,8 @@ pub fn bind_pmu_instance(
 
 /// Falcon v1 PIO staging: copies `bootloader` (whole 256-byte blocks) to the top of IMEM,
 /// tagging block `i` as `(boot_address >> 8) + i`, then `descriptor` to DMEM offset 0 with
-/// auto-increment, and reads the descriptor back.
+/// auto-increment, and reads the descriptor back. The descriptor must be whole 32-bit words
+/// and at most [`MAX_DESCRIPTOR_BYTES`]; anything else is refused before any write.
 pub fn stage_falcon_bootloader(
     io: &mut impl MmioAccess,
     base: u32,
@@ -175,7 +177,7 @@ pub fn stage_falcon_bootloader(
         return Err(Error::Invalid);
     }
     let boot_offset = code_capacity.checked_sub(boot_len).ok_or(Error::Invalid)?;
-    if descriptor.len() > MAX_DESCRIPTOR_BYTES {
+    if descriptor.len() > MAX_DESCRIPTOR_BYTES || !descriptor.len().is_multiple_of(4) {
         return Err(Error::Invalid);
     }
     io.write32(base + 0x180, (1 << 24) | boot_offset);

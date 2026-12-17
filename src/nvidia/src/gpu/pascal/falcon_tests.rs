@@ -75,6 +75,24 @@ fn oversized_descriptor_is_refused_before_any_write() {
 }
 
 #[test]
+fn partial_descriptor_word_is_refused_before_any_write() {
+    for len in [1, 2, 3, 0x51, 0x53] {
+        let mut io = sec2_with_one_imem_block();
+        let descriptor = [0xa5u8; MAX_DESCRIPTOR_BYTES];
+        let r = stage_falcon_bootloader(&mut io, SEC2, &[0; 0x100], 0, &descriptor[..len]);
+        assert_eq!(r, Err(Error::Invalid), "{len:#x}");
+        assert!(io.take_trace().iter().all(|e| e.0 == b'R'), "{len:#x}");
+    }
+    // Whole-word descriptors still stage (the Fake reads the DMEM port back as written).
+    for len in [0, 4, MAX_DESCRIPTOR_BYTES] {
+        let mut io = sec2_with_one_imem_block();
+        let descriptor = [0u8; MAX_DESCRIPTOR_BYTES];
+        let r = stage_falcon_bootloader(&mut io, SEC2, &[0; 0x100], 0, &descriptor[..len]);
+        assert_eq!(r, Ok(()), "{len:#x}");
+    }
+}
+
+#[test]
 fn run_to_halt_matches_linux() {
     replay(v::RUN, |io, clock, _, c| {
         code(run_falcon_bootloader(
