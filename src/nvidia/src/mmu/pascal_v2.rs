@@ -6,6 +6,10 @@
 //! below as Linux-side references, `[A]`). The fault-interrupt helpers and the fault-buffer entry
 //! decoder of that module are not ported here (they belong to the runtime interrupt work).
 //! `pascal_v2_vectors.rs` holds the Linux outputs for these encoders (`[V]`).
+//!
+//! One deliberate difference from the Linux helper: PTEs use their own aperture field
+//! ([`PteAperture`]). The Linux `encode_pte` writes the PDE value (1) for VRAM, which a GP100
+//! PTE reads as peer memory; see [`PteAperture`] and `pte_matches_linux`.
 #![forbid(unsafe_code)]
 
 use nv_win_abi::NvStatus;
@@ -107,7 +111,7 @@ impl Bar1VramSpan {
         let page = u64::from(index);
         let word = encode_pte(PteParams {
             valid: true,
-            aperture: Aperture::VideoMemory,
+            aperture: PteAperture::VideoMemory,
             volatile: false,
             encrypted: false,
             privilege: false,
@@ -118,9 +122,7 @@ impl Bar1VramSpan {
             comptagline: 0,
             kind: 0,
         });
-        // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
-        // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
-        Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+        Some((4 * Self::PAGE + 8 * page, word))
     }
 }
 
@@ -195,6 +197,35 @@ impl Aperture {
             3 => Self::SysMemNcoh,
             _ => Self::Invalid,
         }
+    }
+}
+
+/// GP100 `NV_MMU_VER2_PTE_APERTURE` (PTE bits `2:1`). This is not the PDE field
+/// ([`Aperture`]): in a PTE, 0 selects local VRAM and 1 peer memory, while a PDE uses 0 for
+/// invalid and 1 for VRAM (`dev_mmu.h` `NV_MMU_VER2_PTE_APERTURE_*`; Nouveau
+/// `gp100_vmm_valid`). A PTE has no invalid aperture; `VALID` (bit 0) carries that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PteAperture {
+    VideoMemory = 0,
+    PeerMemory = 1,
+    SysMemCoh = 2,
+    SysMemNcoh = 3,
+}
+
+impl PteAperture {
+    pub const fn from_bits(v: u8) -> Self {
+        match v & 3 {
+            0 => Self::VideoMemory,
+            1 => Self::PeerMemory,
+            2 => Self::SysMemCoh,
+            _ => Self::SysMemNcoh,
+        }
+    }
+
+    /// VRAM and peer PTEs use the `ADDRESS_VID` layout (with `PEER` and `COMPTAGLINE`).
+    const fn is_video(self) -> bool {
+        matches!(self, Self::VideoMemory | Self::PeerMemory)
     }
 }
 
@@ -303,7 +334,7 @@ pub const fn decode_pde_multi(raw: [u64; 2]) -> PdeMultiParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PteParams {
     pub valid: bool,
-    pub aperture: Aperture,
+    pub aperture: PteAperture,
     pub volatile: bool,
     pub encrypted: bool,
     pub privilege: bool,
@@ -316,7 +347,7 @@ pub struct PteParams {
 }
 
 /// Exact `_nv040781rm` (`gmmuFmtInitPte_GP10X`) 8-byte PTE encoder.
-/// - `VALID`: bit 0, `APERTURE`: bits `2:1`, `VOL`: bit 3, `ENCRYPTED`: bit 4
+/// - `VALID`: bit 0, `APERTURE`: bits `2:1` ([`PteAperture`]), `VOL`: bit 3, `ENCRYPTED`: bit 4
 /// - `PRIVILEGE`: bit 5, `READ_ONLY`: bit 6, `ATOMIC_DISABLE`: bit 7
 /// - `ADDR_SYS`: bits `53:8` (shift 12); `ADDR_VID`: bits `32:8` (shift 12), `PEER`: bits `35:33`
 /// - `COMPTAGLINE`: bits `53:36` (18 bits, when VID/PEER), `KIND`: bits `63:56`
@@ -329,29 +360,27 @@ pub const fn encode_pte(p: PteParams) -> u64 {
     raw |= (p.privilege as u64) << 5;
     raw |= (p.read_only as u64) << 6;
     raw |= (p.atomic_disable as u64) << 7;
-    match p.aperture {
-        Aperture::VideoMemory => {
-            raw |= ((p.phys_addr >> 12) & 0x01ff_ffff) << 8;
-            raw |= ((p.peer_id as u64) & 0x7) << 33;
-            raw |= ((p.comptagline as u64) & 0x3_ffff) << 36;
-        }
-        _ => {
-            raw |= ((p.phys_addr >> 12) & 0x3fff_ffff_ffff) << 8;
-        }
+    if p.aperture.is_video() {
+        raw |= ((p.phys_addr >> 12) & 0x01ff_ffff) << 8;
+        raw |= ((p.peer_id as u64) & 0x7) << 33;
+        raw |= ((p.comptagline as u64) & 0x3_ffff) << 36;
+    } else {
+        raw |= ((p.phys_addr >> 12) & 0x3fff_ffff_ffff) << 8;
     }
     raw |= (p.kind as u64) << 56;
     raw
 }
 
 pub const fn decode_pte(raw: u64) -> PteParams {
-    let aperture = Aperture::from_bits(((raw >> 1) & 0x3) as u8);
-    let (phys_addr, peer_id, comptagline) = match aperture {
-        Aperture::VideoMemory => (
+    let aperture = PteAperture::from_bits(((raw >> 1) & 0x3) as u8);
+    let (phys_addr, peer_id, comptagline) = if aperture.is_video() {
+        (
             ((raw >> 8) & 0x01ff_ffff) << 12,
             ((raw >> 33) & 0x7) as u8,
             ((raw >> 36) & 0x3_ffff) as u32,
-        ),
-        _ => ((((raw >> 8) & 0x3fff_ffff_ffff) << 12), 0, 0),
+        )
+    } else {
+        ((((raw >> 8) & 0x3fff_ffff_ffff) << 12), 0, 0)
     };
     PteParams {
         valid: (raw & 1) != 0,
@@ -526,9 +555,31 @@ mod tests {
         }
     }
 
+    /// The Linux helper's PTE encoder (c47cf337 `mmu_v2_pascal::encode_pte`): it writes the
+    /// PDE aperture value, so VRAM is 1 and the `ADDRESS_VID` layout follows that value.
+    fn linux_encode_pte(p: PteParams, aperture: Aperture) -> u64 {
+        let raw = encode_pte(PteParams {
+            aperture: PteAperture::SysMemCoh,
+            phys_addr: 0,
+            peer_id: 0,
+            comptagline: 0,
+            ..p
+        }) & !(3 << 1);
+        let fields = match aperture {
+            Aperture::VideoMemory => {
+                (((p.phys_addr >> 12) & 0x01ff_ffff) << 8)
+                    | ((u64::from(p.peer_id) & 0x7) << 33)
+                    | ((u64::from(p.comptagline) & 0x3_ffff) << 36)
+            }
+            _ => ((p.phys_addr >> 12) & 0x3fff_ffff_ffff) << 8,
+        };
+        raw | ((aperture as u64) << 1) | fields
+    }
+
     #[test]
     fn pte_matches_linux() {
         assert!(v::PTE.len() >= 90);
+        let mut hardware_checked = 0;
         for &(
             valid,
             aperture,
@@ -546,7 +597,7 @@ mod tests {
         {
             let p = PteParams {
                 valid,
-                aperture,
+                aperture: PteAperture::VideoMemory,
                 volatile,
                 encrypted,
                 privilege,
@@ -557,10 +608,75 @@ mod tests {
                 comptagline,
                 kind,
             };
-            assert_eq!(encode_pte(p), raw, "{p:?}");
-            assert_eq!(encode_pte(decode_pte(raw)), raw);
+            // The recorded Linux words, as Linux encodes them.
+            assert_eq!(
+                linux_encode_pte(p, aperture),
+                raw,
+                "linux {p:?} {aperture:?}"
+            );
+            // The hardware encoding differs from Linux only in the VRAM aperture field
+            // (dev_mmu.h: PTE VIDEO_MEMORY = 0). Linux `Invalid` has no PTE equivalent.
+            let (pte_aperture, expected) = match aperture {
+                Aperture::VideoMemory => (PteAperture::VideoMemory, raw & !(3 << 1)),
+                Aperture::SysMemCoh => (PteAperture::SysMemCoh, raw),
+                Aperture::SysMemNcoh => (PteAperture::SysMemNcoh, raw),
+                Aperture::Invalid => continue,
+            };
+            let p = PteParams {
+                aperture: pte_aperture,
+                ..p
+            };
+            assert_eq!(encode_pte(p), expected, "{p:?}");
+            assert_eq!(encode_pte(decode_pte(expected)), expected);
+            hardware_checked += 1;
         }
+        assert!(hardware_checked >= 60, "{hardware_checked}");
         assert_eq!(encode_sparse_pte(), 8);
+    }
+
+    #[test]
+    fn pte_aperture_is_the_gp100_pte_field() {
+        let pte = |aperture, phys_addr| PteParams {
+            valid: true,
+            aperture,
+            volatile: false,
+            encrypted: false,
+            privilege: false,
+            read_only: false,
+            atomic_disable: false,
+            phys_addr,
+            peer_id: 0,
+            comptagline: 0,
+            kind: 0,
+        };
+        // Local VRAM is aperture 0; the PDE value 1 is peer memory in a PTE.
+        assert_eq!(encode_pte(pte(PteAperture::VideoMemory, 0x1000)), 0x101);
+        assert_eq!(
+            encode_pte(pte(PteAperture::VideoMemory, 0x20_0000)),
+            0x2_0001
+        );
+        assert_eq!(decode_pte(0x101), pte(PteAperture::VideoMemory, 0x1000));
+        assert_eq!(
+            decode_pte(0x2_0001),
+            pte(PteAperture::VideoMemory, 0x20_0000)
+        );
+        assert_eq!(decode_pte(0x103), pte(PteAperture::PeerMemory, 0x1000));
+        assert_eq!(encode_pte(pte(PteAperture::SysMemCoh, 0x1000)), 0x105);
+        assert_eq!(encode_pte(pte(PteAperture::SysMemNcoh, 0x1000)), 0x107);
+        // Peer PTEs use the VID layout: PEER in 35:33, address capped at 32:8.
+        let peer = PteParams {
+            peer_id: 5,
+            ..pte(PteAperture::PeerMemory, 0x1f_ffff_f000)
+        };
+        assert_eq!(encode_pte(peer), (5 << 33) | 0x1_ffff_ff03);
+        assert_eq!(decode_pte(encode_pte(peer)), peer);
+        // The PDE mapping is unchanged.
+        let pde = encode_pde_single(PdeSingleParams {
+            aperture: Aperture::VideoMemory,
+            volatile: false,
+            addr: 0x1000,
+        });
+        assert_eq!(pde, 0x102);
     }
 
     #[test]

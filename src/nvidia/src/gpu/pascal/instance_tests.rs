@@ -7,7 +7,9 @@ use super::instance::{
 };
 use super::instance_vectors as v;
 use super::replay::{assert_trace, Fake};
-use crate::mmu::pascal_v2::{encode_pde_single, encode_pte, Aperture, PdeSingleParams, PteParams};
+use crate::mmu::pascal_v2::{
+    encode_pde_single, encode_pte, Aperture, PdeSingleParams, PteAperture, PteParams,
+};
 use crate::mmu::ramin::{encode_pdb, BaseFeatures, RootDescriptor, Target};
 use std::vec;
 
@@ -95,7 +97,7 @@ fn instance_image_entries_are_pascal_v2_encodings() {
     for page in 0..3u64 {
         let pte = encode_pte(PteParams {
             valid: true,
-            aperture: Aperture::VideoMemory,
+            aperture: PteAperture::VideoMemory,
             volatile: false,
             encrypted: false,
             privilege: false,
@@ -105,7 +107,7 @@ fn instance_image_entries_are_pascal_v2_encodings() {
             peer_id: 0,
             comptagline: 0,
             kind: 0,
-        }) & !(3 << 1);
+        });
         assert_eq!(
             word(&image, 5 * PAGE as usize + (16 + page as usize) * 8),
             pte
