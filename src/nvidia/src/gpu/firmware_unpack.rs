@@ -134,8 +134,8 @@ impl<const N: usize> Table<N> {
     /// code-length code. Over-subscribed sets were already refused by [`Table::build`].
     fn complete(&self, single: bool) -> Result<(), Kind> {
         let mut space = 0u32;
-        for bits in 1..16 {
-            space += u32::from(self.count[bits]) << (15 - bits);
+        for (bits, &count) in self.count.iter().enumerate().skip(1) {
+            space += u32::from(count) << (15 - bits);
         }
         if space == 0 || space == 1 << 15 || (single && self.bits == 1) {
             Ok(())
