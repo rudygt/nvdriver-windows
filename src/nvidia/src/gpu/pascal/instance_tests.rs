@@ -59,6 +59,25 @@ fn instance_images_match_linux() {
     }
 }
 
+/// A byte count that overflows the leaf arithmetic is rejected, not a panic (the release
+/// profile keeps overflow checks on).
+#[test]
+fn instance_image_rejects_an_overflowing_size() {
+    let mut image = vec![0u8; 6 * PAGE as usize];
+    for bytes in [usize::MAX, usize::MAX - 0xffff] {
+        assert_eq!(
+            instance_image(0x10_0000, 0x20_0000, 0x1_0000, bytes, 0, &mut image),
+            Err(super::Error::Invalid)
+        );
+    }
+    assert!(image.iter().all(|&b| b == 0));
+    // The largest single-leaf size at this base still maps.
+    assert_eq!(
+        instance_image(0x10_0000, 0x20_0000, 0x1_0000, 0x1f_0000, 0, &mut image),
+        Ok(())
+    );
+}
+
 /// The hand-built entries are the v2 encoder outputs: VRAM PDEs, VRAM PTEs with the GP100
 /// PTE aperture 0, and a version-2, 64 KiB big-page PDB.
 #[test]

@@ -68,7 +68,10 @@ pub fn instance_image(
 ) -> Result<(), Error> {
     const REGION: u64 = 0x200000;
     let offset = virtual_base % REGION;
-    let leaves = (offset + bytes as u64).div_ceil(REGION);
+    let leaves = offset
+        .checked_add(bytes as u64)
+        .ok_or(Error::Invalid)?
+        .div_ceil(REGION);
     let first_leaf = virtual_base / REGION % 256;
     if (instance | data | virtual_base) & (PAGE - 1) != 0
         || virtual_base >= 1 << 49
