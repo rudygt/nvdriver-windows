@@ -573,7 +573,8 @@ mod tests {
         assert_eq!(done.bytes(), 90504);
         // The DEFLATE stream ends 8 bytes before the stored record (34204 of 34212 B);
         // unpack() leaves trailing container bytes uninterpreted, as on Linux.
-        assert!(done.input_consumed() <= record.stored.len());
+        assert_eq!(record.stored.len(), 34_212);
+        assert_eq!(done.input_consumed(), 34_204);
 
         let netlist = Netlist::parse(&decoded, LIMITS).unwrap();
         assert_eq!(netlist.header_word0(), 0);

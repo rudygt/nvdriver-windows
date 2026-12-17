@@ -551,6 +551,26 @@ mod tests {
     }
 
     #[test]
+    fn input_consumed_stops_at_the_stream_end() {
+        // Trailing container bytes are not part of the stream.
+        let mut storage = FIXED.to_vec();
+        storage.extend_from_slice(&[0xa5; 8]);
+        let mut output = [0u8; 23];
+        let mut workspace = Box::new(Workspace::new());
+        let done = unpack(deflated(23), &storage, &mut output, &mut workspace, LIMITS).unwrap();
+        assert_eq!(done.input_consumed(), FIXED.len());
+        let done = unpack(
+            deflated(32),
+            &DYNAMIC,
+            &mut [0u8; 32],
+            &mut workspace,
+            LIMITS,
+        )
+        .unwrap();
+        assert_eq!(done.input_consumed(), DYNAMIC.len());
+    }
+
+    #[test]
     fn stored_records_are_copied_verbatim() {
         let header = Header {
             decoded_size: 4,
