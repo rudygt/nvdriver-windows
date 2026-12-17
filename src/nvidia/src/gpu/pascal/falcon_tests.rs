@@ -1,7 +1,7 @@
 //! Replays the Linux falcon register traces (`falcon_vectors.rs`) against [`super::falcon`].
 use super::falcon::*;
 use super::falcon_vectors as v;
-use super::replay::{assert_trace, Fake};
+use super::replay::{assert_trace, Fake, Fixture};
 use super::Error;
 
 fn code(r: Result<(), Error>) -> i64 {
@@ -56,9 +56,18 @@ fn bootloader_staging_matches_linux() {
     });
 }
 
+/// SEC2 with one 256-byte IMEM block (HWCFG = 1), so a 256-byte bootloader passes the
+/// capacity check and staging reaches the descriptor checks.
+fn sec2_with_one_imem_block() -> Fake {
+    Fake::new(&Fixture {
+        init: &[(SEC2 + 0x108, 1)],
+        scripts: &[],
+    })
+}
+
 #[test]
 fn oversized_descriptor_is_refused_before_any_write() {
-    let mut io = Fake::default();
+    let mut io = sec2_with_one_imem_block();
     let descriptor = [0u8; MAX_DESCRIPTOR_BYTES + 4];
     let r = stage_falcon_bootloader(&mut io, SEC2, &[0; 0x100], 0, &descriptor);
     assert_eq!(r, Err(Error::Invalid));
