@@ -15,6 +15,9 @@ REV = "c47cf337"
 FW = "src/nvidia/kernel/gp107_firmware.rs"
 GR = "src/nvidia/kernel/gp107_gr.rs"
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Upper bounds for the two git reads; a stalled repository fails the run instead of hanging.
+SHOW_TIMEOUT_S = 60
+ARCHIVE_TIMEOUT_S = 300
 
 # (path, first, last, expected first-line prefix). 1-based inclusive.
 RANGES = [
@@ -41,9 +44,15 @@ WRAPPED = [
      "    Ok(())\n}\n"),
 ]
 
+def git(args, timeout, text=False):
+    try:
+        return subprocess.run(["git", "-C", LINUX, *args], check=True, capture_output=True,
+                              text=text, timeout=timeout).stdout
+    except subprocess.TimeoutExpired:
+        sys.exit(f"git {args[0]} timed out after {timeout} s; nothing regenerated")
+
 def show(path):
-    return subprocess.run(["git", "-C", LINUX, "show", f"{REV}:{path}"], check=True,
-                          capture_output=True, text=True).stdout.splitlines(keepends=True)
+    return git(["show", f"{REV}:{path}"], SHOW_TIMEOUT_S, text=True).splitlines(keepends=True)
 
 def main():
     cache = {}
@@ -63,9 +72,8 @@ def main():
         out.append(head + chunk + foot)
     with open(os.path.join(HERE, "src", "verbatim.rs"), "w") as f:
         f.write("".join(out))
-    archive = subprocess.run(["git", "-C", LINUX, "archive", REV, "src/common", "src/nvidia/src",
-                              "src/nvidia/Cargo.toml", "Cargo.toml", "Cargo.lock"],
-                             check=True, capture_output=True).stdout
+    archive = git(["archive", REV, "src/common", "src/nvidia/src", "src/nvidia/Cargo.toml",
+                   "Cargo.toml", "Cargo.lock"], ARCHIVE_TIMEOUT_S)
     dest = os.path.join(HERE, "linux-src")
     os.makedirs(dest, exist_ok=True)
     tarfile.open(fileobj=io.BytesIO(archive)).extractall(dest, filter="data")
