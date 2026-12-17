@@ -128,6 +128,21 @@ impl<const N: usize> Table<N> {
         }
         Ok(())
     }
+    /// zlib `inflate_table` rule for a built dynamic code: the set must be complete, or empty
+    /// (a literal-only block has no distance codes). `single` also accepts one 1-bit code,
+    /// which RFC 1951 allows for the literal/length and distance codes but not for the
+    /// code-length code. Over-subscribed sets were already refused by [`Table::build`].
+    fn complete(&self, single: bool) -> Result<(), Kind> {
+        let mut space = 0u32;
+        for bits in 1..16 {
+            space += u32::from(self.count[bits]) << (15 - bits);
+        }
+        if space == 0 || space == 1 << 15 || (single && self.bits == 1) {
+            Ok(())
+        } else {
+            Err(Kind::InvalidTree)
+        }
+    }
     fn decode(&self, input: &mut Bits<'_>) -> Result<u16, Kind> {
         let mut code = 0u32;
         for bits in 1..=usize::from(self.bits) {
@@ -244,6 +259,7 @@ impl Decoder<'_, '_> {
             workspace.lengths[position] = self.input.take(3)? as u8;
         }
         workspace.length_code.build(&workspace.lengths[..19])?;
+        workspace.length_code.complete(false)?;
         let total = literals + distances;
         let mut index = 0;
         while index < total {
@@ -278,9 +294,11 @@ impl Decoder<'_, '_> {
             return Err(Kind::InvalidTree);
         }
         workspace.literal.build(&workspace.lengths[..literals])?;
+        workspace.literal.complete(true)?;
         workspace
             .distance
             .build(&workspace.lengths[literals..total])?;
+        workspace.distance.complete(true)?;
         Ok(())
     }
     fn compressed(&mut self, workspace: &Workspace) -> Result<(), Kind> {
@@ -451,6 +469,34 @@ mod tests {
         0xff, 0x0f, 0x4c, 0x92, 0x71, 0xb7, 0x08, 0x2f, 0xad, 0x4a, 0xe6, 0xc3, 0x4e, 0xd2, 0x03,
     ];
 
+    // Hand-built dynamic blocks for the code-completeness rule (zlib `inflate_table`); each
+    // one checked against CPython zlib, wbits -15. 'A' + (length 3, distance 1) = "AAAA".
+    /// Sole distance code with one bit: valid, "AAAA".
+    const DIST_ONE_BIT: [u8; 14] = [
+        0x0d, 0xc0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0xa0, 0x6d, 0xfe, 0x3f, 0x55, 0x5a,
+    ];
+    /// Same block, sole distance code with two bits: zlib "invalid distances set".
+    const DIST_TWO_BIT: [u8; 15] = [
+        0x0d, 0xc0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0xa0, 0x6d, 0xfe, 0x3f, 0x55, 0x99, 0x00,
+    ];
+    /// Literal-only block, no distance codes: valid, "AAA".
+    const NO_DISTANCE: [u8; 14] = [
+        0x05, 0xc0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0xa0, 0x6d, 0xfe, 0x3f, 0x25, 0x08,
+    ];
+    /// Literal/length code of two 2-bit codes: zlib "invalid literal/lengths set".
+    const LITERAL_INCOMPLETE: [u8; 14] = [
+        0x05, 0xc0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0xa0, 0x6d, 0xfd, 0x3f, 0x15, 0x20,
+    ];
+    /// Stored "AB", then a final dynamic block whose only literal code is a 1-bit EOB: valid.
+    const LITERAL_EOB_ONLY: [u8; 19] = [
+        0x00, 0x02, 0x00, 0xfd, 0xff, 0x41, 0x42, 0x05, 0xc0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80,
+        0xa0, 0xff, 0xaf, 0x05,
+    ];
+    /// Code-length code of three 2-bit codes: zlib "invalid code lengths set".
+    const CODE_LENGTH_INCOMPLETE: [u8; 14] = [
+        0x05, 0xc0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x6c, 0xf6, 0x2f, 0x25, 0x08,
+    ];
+
     fn lcg_text(n: usize) -> Vec<u8> {
         let mut x: u32 = 1;
         (0..n)
@@ -484,6 +530,24 @@ mod tests {
         );
         assert_eq!(run(deflated(7), &STORED).unwrap(), b"stored!");
         assert_eq!(run(deflated(32), &DYNAMIC).unwrap(), lcg_text(32));
+    }
+
+    #[test]
+    fn dynamic_codes_must_be_complete() {
+        assert_eq!(run(deflated(4), &DIST_ONE_BIT).unwrap(), b"AAAA");
+        assert_eq!(run(deflated(3), &NO_DISTANCE).unwrap(), b"AAA");
+        assert_eq!(run(deflated(2), &LITERAL_EOB_ONLY).unwrap(), b"AB");
+        for (name, stream, size) in [
+            ("distance", &DIST_TWO_BIT[..], 4),
+            ("literal", &LITERAL_INCOMPLETE[..], 2),
+            ("code length", &CODE_LENGTH_INCOMPLETE[..], 3),
+        ] {
+            assert_eq!(
+                run(deflated(size), stream).unwrap_err().kind,
+                Kind::InvalidTree,
+                "{name}"
+            );
+        }
     }
 
     #[test]
