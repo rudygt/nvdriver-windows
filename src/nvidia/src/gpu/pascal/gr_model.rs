@@ -39,6 +39,34 @@ const GR_ACTIVITY: u32 = 0x40_0700;
 const PRAMIN: core::ops::Range<u32> = 0x70_0000..0x71_0000;
 const WINDOW: u32 = 0x1700;
 
+/// Registers the bring-up after staging, or the teardown, tests bits of, and how many reads to
+/// leave alone first. FECS mailbox 0 is read for its boot, the context bind and the golden save.
+pub const TESTED_BITS: [(u32, u32); 13] = [
+    (0x1710, 0),
+    (0x2284, 0),
+    (0x2634, 0),
+    (0x7_0000, 0),
+    (0x10_0c80, 0),
+    (0x40_4170, 0),
+    (GR_STATUS, 0),
+    (GR_ACTIVITY, 0),
+    (FECS + 0x614, 0),
+    (0x80_001c, 0),
+    (MAILBOX0, 0),
+    (MAILBOX0, MAILBOX_READS - 7),
+    (MAILBOX0, MAILBOX_READS - 3),
+];
+/// Reads of FECS mailbox 0 in a clean run; the last four are the golden save, the four before
+/// them the bind. The first read of each four belongs to a read-modify-write.
+pub const MAILBOX_READS: u32 = 21;
+
+/// Adds one word to a digest.
+pub fn fold(digest: u64, word: u64) -> u64 {
+    (digest ^ word)
+        .wrapping_mul(0x100_0000_01b3)
+        .rotate_left(29)
+}
+
 /// One modelled board.
 #[derive(Clone, Debug)]
 pub struct Board {
@@ -459,9 +487,7 @@ impl Model {
 
     fn record(&mut self, kind: u8, address: u32, value: u32) {
         for part in [u64::from(address) << 8 | u64::from(kind), u64::from(value)] {
-            self.digest = (self.digest ^ part)
-                .wrapping_mul(0x100_0000_01b3)
-                .rotate_left(29);
+            self.digest = fold(self.digest, part);
         }
         self.events += 1;
         if let Some(trace) = &mut self.trace {

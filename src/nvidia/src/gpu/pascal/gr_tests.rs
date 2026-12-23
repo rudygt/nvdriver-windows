@@ -461,6 +461,30 @@ fn every_fault_after_staging_matches_linux() {
 }
 
 #[test]
+fn status_bits_are_tested_as_on_linux() {
+    assert!(v::SINGLE_BIT
+        .iter()
+        .map(|row| row.0)
+        .eq(gr_model::TESTED_BITS));
+    with_tables(|tables| {
+        let (engine, device) = staged(tables);
+        for ((register, skip), results, expected) in v::SINGLE_BIT {
+            let mut digests = 0;
+            for (bit, result) in results.iter().enumerate() {
+                let device = device.fork();
+                device.restart(Fault::Register(*register, *skip, 1 << bit));
+                let mut engine = engine.clone();
+                let started = start(&mut engine, &device, Part::SecondHalf);
+                let down = teardown(&mut engine, &device);
+                assert_eq!((started, down), *result, "{register:#x} bit {bit}");
+                digests = gr_model::fold(digests, device.run().1);
+            }
+            assert_eq!(digests, *expected, "{register:#x}");
+        }
+    });
+}
+
+#[test]
 fn every_teardown_fault_matches_linux() {
     with_tables(|tables| {
         let (mut engine, device) = staged(tables);
@@ -585,7 +609,8 @@ fn allocation_failure_is_reported_before_any_access() {
 fn pmc_enable_restore_checks_the_readback() {
     let device = Device::new(Model::new(&gr_model::full_gp104()));
     let mut io = device.clone();
-    assert_eq!(restore_pmc_enable(&mut io, 0x4000_3121), Ok(()));
+    assert_eq!(restore_pmc_enable(&mut io, 0x4000_0120), Ok(()));
+    assert_eq!(MmioAccess::read32(&io, 0x200), 0x4000_0120);
     device.restart(Fault::Register(0x200, 0, 0));
     assert_eq!(restore_pmc_enable(&mut io, 0x4000_3121), Err(Error::Io));
 }

@@ -25,5 +25,6 @@ What the vectors cover:
 - `EARLY`, `STAGING`, `SECOND_HALF`, `TEARDOWN`: one injected fault per case. Every register the code reads is tried
   dead, stuck at zero and stuck at ones; every FECS reply is tried lost and failed; every BAR1 operation is tried
   failing.
+- `SINGLE_BIT`: every register whose bits the code tests, stuck at each single bit in turn.
 
 Not part of the workspace (excluded in the root `Cargo.toml`), not built by `validate_all.ps1`.

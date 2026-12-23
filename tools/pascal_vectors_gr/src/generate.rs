@@ -322,6 +322,25 @@ fn sweeps(out: &mut String) {
         &rows,
     );
 
+    out.push_str(
+        "/// Each register of `TESTED_BITS` stuck at a single bit, for all 32 bits.\n\
+         /// Register and reads left alone, then `(start, teardown)` results per bit, then the digest of the 32 digests.\n\
+         pub const SINGLE_BIT: &[SingleBit] = &[\n",
+    );
+    assert_eq!(ready.reads[&FECS_MAILBOX], gr_model::MAILBOX_READS);
+    for (register, skip) in gr_model::TESTED_BITS {
+        let mut results = [(0, 0); 32];
+        let mut digests = 0;
+        for (bit, result) in results.iter_mut().enumerate() {
+            let (start, state) = second_half(Fault::Register(register, skip, 1 << bit));
+            let (down, _) = teardown(state);
+            *result = (start, down);
+            digests = gr_model::fold(digests, take().digest().1);
+        }
+        let _ = writeln!(out, "    (({register:#x}, {skip}), {results:?}, {digests:#x}),");
+    }
+    out.push_str("];\n\n");
+
     // Teardown alone, after a clean start.
     let down = |fault| {
         let mut model = ready.clone();
@@ -353,6 +372,7 @@ pub fn vectors() -> String {
          // read/write. Traces leave out PRAMIN data and window selection; digests include them.\n\n\
          use super::gr_model::Fault::{self, *};\nuse super::replay::Op;\nuse super::sm_order::PesMasks;\n\n\
          /// `(result, recorded accesses, digest)`.\npub type Run = (i32, u32, u64);\n\n\
+         pub type SingleBit = ((u32, u32), [(i32, i32); 32], u64);\n\n\
          /// Fault, start result, teardown result, recorded accesses, digest.\n\
          pub struct Row(pub Fault, pub i32, pub i32, pub u32, pub u64);\n\n\
          pub struct Initialize {\n    pub name: &'static str,\n    \
