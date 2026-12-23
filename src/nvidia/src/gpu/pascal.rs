@@ -27,6 +27,10 @@ pub mod instance;
 pub mod pramin;
 pub mod vpr_scrub;
 pub mod wpr;
+pub mod gr_buffers;
+pub mod instance;
+pub mod pramin;
+pub mod sm_order;
 
 #[cfg(test)]
 mod acr_fixture;
@@ -70,6 +74,7 @@ mod vpr_scrub_vectors;
 #[cfg(test)]
 #[rustfmt::skip]
 mod wpr_vectors;
+mod sm_order_tests;
 
 /// Stands in for Linux `nv_rs_os_schedule_tick` (`schedule_timeout(1)`, one jiffy) inside
 /// the time-based polls. Only the wait granularity depends on it; the deadlines are absolute.
