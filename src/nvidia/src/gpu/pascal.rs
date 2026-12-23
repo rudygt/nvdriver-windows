@@ -6,6 +6,9 @@
 //! functions only need BAR0 register I/O, a clock and PRAMIN, so they move here behind
 //! [`crate::gpu::MmioAccess`] and [`crate::platform`] with the same register sequences.
 //!
+//! The ACR step ([`acr`], [`acr_image`], [`wpr`], [`vpr_scrub`], [`flush_page`]) comes from the
+//! later commit aaeb3499, which also ran a GTX 1080 (`GP104`) on Linux.
+//!
 //! Nothing in this module is wired into `DxgkDdiStartDevice` yet: a GP102 StartDevice still
 //! fails closed with `STATUS_NOT_SUPPORTED`. No claim about stock `nvlddmkm.sys` (582.78)
 //! behavior is made here; the reference is the Linux implementation (`[A]` static reading of
@@ -22,6 +25,7 @@ pub mod falcon;
 pub mod flush_page;
 pub mod instance;
 pub mod pramin;
+pub mod vpr_scrub;
 pub mod wpr;
 
 #[cfg(test)]
@@ -57,6 +61,12 @@ mod pramin_tests;
 mod pramin_vectors;
 #[cfg(test)]
 pub(crate) mod replay;
+#[cfg(test)]
+mod vpr_scrub_tests;
+#[cfg(test)]
+#[rustfmt::skip]
+#[allow(clippy::type_complexity)]
+mod vpr_scrub_vectors;
 #[cfg(test)]
 #[rustfmt::skip]
 mod wpr_vectors;
