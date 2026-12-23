@@ -16,10 +16,19 @@
 
 use crate::gpu::MmioAccess;
 
+pub mod acr_image;
 pub mod falcon;
 pub mod instance;
 pub mod pramin;
+pub mod wpr;
 
+#[cfg(test)]
+mod acr_fixture;
+#[cfg(test)]
+mod acr_image_tests;
+#[cfg(test)]
+#[rustfmt::skip]
+mod acr_image_vectors;
 #[cfg(test)]
 mod falcon_tests;
 #[cfg(test)]
@@ -40,6 +49,9 @@ mod pramin_tests;
 mod pramin_vectors;
 #[cfg(test)]
 pub(crate) mod replay;
+#[cfg(test)]
+#[rustfmt::skip]
+mod wpr_vectors;
 
 /// Stands in for Linux `nv_rs_os_schedule_tick` (`schedule_timeout(1)`, one jiffy) inside
 /// the time-based polls. Only the wait granularity depends on it; the deadlines are absolute.
