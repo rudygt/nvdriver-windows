@@ -7,9 +7,11 @@ use super::acr::{
     GraphicsTeardown, PreparedAcr,
 };
 use super::acr_fixture::{
-    bounds_cases, cycle_cases, digest, shorten, Codes, Config, Device, Files, ReadFault, Rng,
-    FB_BYTES, GRAPHICS_ENABLE, LOADED, NOT_RUN, SCRATCH_BYTES, SHADOW,
+    bounds_cases, cycle_cases, digest, pair_records, shorten, Codes, Config, Device, Files,
+    ReadFault, Rng, FB_BYTES, GRAPHICS_ENABLE, LOADED, NOT_RUN, PAIRS, SCRATCH_BYTES, SHADOW,
 };
+use super::acr_image::{AcrBootloader, AcrUcode};
+use super::acr_image_tests::{acr_records, boot_records};
 use super::acr_vectors as v;
 use super::falcon::{masked_write, PMC_ENABLE};
 use super::flush_page::{BusMaster, ContextFlushPage};
@@ -182,10 +184,10 @@ fn inputs(files: &Files) -> AcrInputs<'_> {
             image,
             signature,
         },
-        load: &files.load,
-        load_bootloader: &files.load_bootloader,
-        unload: &files.unload,
-        unload_bootloader: &files.unload_bootloader,
+        load: AcrUcode::File(&files.load),
+        load_bootloader: AcrBootloader::File(&files.load_bootloader),
+        unload: AcrUcode::File(&files.unload),
+        unload_bootloader: AcrBootloader::File(&files.unload_bootloader),
     }
 }
 
@@ -235,6 +237,10 @@ fn stop_in(
 /// The calls an integrator makes, in the order of Linux `run_runtime_inner` and `stop`. Returns
 /// the stage the cycle ended in.
 fn run(gpu: &Gpu, files: &Files) -> (Codes, Option<AcrStage>) {
+    run_with(gpu, &inputs(files))
+}
+
+fn run_with(gpu: &Gpu, inputs: &AcrInputs<'_>) -> (Codes, Option<AcrStage>) {
     let config = gpu.with(|d| d.config.clone());
     let mut codes = Codes {
         prepare: NOT_RUN,
@@ -242,7 +248,7 @@ fn run(gpu: &Gpu, files: &Files) -> (Codes, Option<AcrStage>) {
         restore: NOT_RUN,
     };
     // Linux composes the images before it opens the aperture.
-    let firmware = match PreparedAcr::<Buffer>::new(&inputs(files), config.shadow, config.debug) {
+    let firmware = match PreparedAcr::<Buffer>::new(inputs, config.shadow, config.debug) {
         Ok(firmware) => firmware,
         Err(error) => {
             codes.prepare = error.errno();
@@ -298,11 +304,11 @@ fn outcome(config: &Config, files: &Files) -> v::Outcome {
 
 #[test]
 fn cycle_cases_match_linux() {
-    let files = Files::new();
     let cases = cycle_cases();
     assert_eq!(cases.len(), v::CYCLE.len());
     for ((name, config), linux) in cases.into_iter().zip(v::CYCLE) {
         assert_eq!(name, linux.0);
+        let files = Files::of(config.pair);
         assert_eq!(outcome(&config, &files), linux.1, "{name}");
     }
 }
@@ -321,6 +327,56 @@ fn normal_cycle_matches_linux_event_by_event() {
         );
     }
     assert_eq!(trace.len(), v::CYCLE_TRACE.len());
+}
+
+/// Linux never ran its own records form for the unload image or together with this WPR image.
+/// Here the whole cycle differs from the one with files, which matches Linux, only in the two
+/// known ways: the read mask of the region descriptor and two zero words behind each boot
+/// descriptor.
+#[test]
+fn r580_records_differ_from_files_only_in_the_descriptors() {
+    for pair in 0..PAIRS.len() {
+        let mut config = Config::new();
+        config.pair = Some(pair);
+        let files = Files::of(config.pair);
+        let [load, unload] = pair_records(pair);
+        let mut inputs = inputs(&files);
+        let (by_file, by_records) = (Gpu::new(&config), Gpu::new(&config));
+        let (codes, stage) = run_with(&by_file, &inputs);
+        assert_eq!((codes.prepare, codes.load, codes.restore), (0, 0, 0));
+        assert_eq!(stage, Some(AcrStage::Restored));
+        inputs.load = AcrUcode::Records(acr_records(&load));
+        inputs.load_bootloader = boot_records(&files.load_bootloader);
+        inputs.unload = AcrUcode::Records(acr_records(&unload));
+        inputs.unload_bootloader = boot_records(&files.unload_bootloader);
+        let (codes, stage) = run_with(&by_records, &inputs);
+        assert_eq!((codes.prepare, codes.load, codes.restore), (0, 0, 0));
+        assert_eq!(stage, Some(AcrStage::Restored));
+        assert!(by_records.with(|d| d.vram_is_original()));
+
+        let file_events = by_file.with(|d| d.trace.clone());
+        let mut expected = file_events.iter().peekable();
+        let (mut masks, mut zeros) = (0, 0);
+        for event in by_records.with(|d| d.trace.clone()) {
+            let Some(&&file) = expected.peek() else {
+                panic!("extra {event:x?}")
+            };
+            if event == file {
+                expected.next();
+            } else if (event.0, event.1, event.2, file.2) == (file.0, file.1, 0xc, 0xf) {
+                masks += 1;
+                expected.next();
+            } else {
+                // DMEM data port of SEC2 or the PMU, written or read back.
+                assert_eq!(event.2, 0, "{event:x?}, file {file:x?}");
+                assert!([0x8_71c4, 0x10_a1c4].contains(&event.1), "{event:x?}");
+                zeros += 1;
+            }
+        }
+        assert_eq!(expected.next(), None);
+        // Everything is written and read back; staged on the PMU, on SEC2, and on the PMU again.
+        assert_eq!((masks, zeros), (2, 12), "pair {pair}");
+    }
 }
 
 /// One part of the read faults; the parts are separate tests so that they run in parallel.

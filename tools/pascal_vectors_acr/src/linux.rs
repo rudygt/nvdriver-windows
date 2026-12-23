@@ -16,7 +16,7 @@ use std::cell::RefCell;
 thread_local! {
     pub static DEVICE: RefCell<Option<Device>> = const { RefCell::new(None) };
     pub static NOTES: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
-    static FILES: Files = Files::new();
+    static FILES: RefCell<Files> = RefCell::new(Files::new());
 }
 
 pub fn device<T>(f: impl FnOnce(&mut Device) -> T) -> T {
@@ -26,6 +26,7 @@ pub fn device<T>(f: impl FnOnce(&mut Device) -> T) -> T {
 pub fn install(config: &Config) {
     DEVICE.with(|d| *d.borrow_mut() = Some(Device::new(config.clone())));
     NOTES.with(|n| n.borrow_mut().clear());
+    FILES.with(|f| *f.borrow_mut() = Files::of(config.pair));
 }
 
 pub fn take_device() -> Device {
@@ -137,7 +138,13 @@ impl FirmwareBytes {
                 return Err(-2);
             }
         }
-        FILES.with(|files| files.by_name(name).map(|b| Self(b.to_vec())).ok_or(-2))
+        FILES.with(|files| {
+            files
+                .borrow()
+                .by_name(name)
+                .map(|b| Self(b.to_vec()))
+                .ok_or(-2)
+        })
     }
     fn bytes(&self) -> &[u8] {
         &self.0

@@ -3,14 +3,46 @@
 extern crate std;
 
 use super::acr_fixture::{
-    acr_mutation, acr_ucode, stock_mutation, wpr_mutation, GraphicsFiles, Hash, ACR_MUTATIONS,
-    IMAGE_ADDRESSES, PLACEMENTS, STOCK_MUTATIONS, WPR_ADDRESSES, WPR_MUTATIONS,
+    acr_bootloader, acr_file, acr_mutation, acr_ucode, pair_records, stock_mutation, wpr_mutation,
+    GraphicsFiles, Hash, Records, ACR_MUTATIONS, IMAGE_ADDRESSES, PAIRS, PLACEMENTS,
+    STOCK_MUTATIONS, WPR_ADDRESSES, WPR_MUTATIONS,
 };
-use super::acr_image::{AcrFirmware, StockLoad};
+use super::acr_image::{AcrBootloader, AcrFirmware, AcrRecords, AcrUcode};
 use super::wpr::{compose, GraphicsFirmware, Sec2Firmware};
 use super::{acr_image_vectors as image_v, wpr_vectors as wpr_v, Error};
 use std::vec;
 use std::vec::Vec;
+
+fn parse<'a>(ucode: &'a [u8], boot: &'a [u8]) -> Result<AcrFirmware<'a>, Error> {
+    AcrFirmware::parse(AcrUcode::File(ucode), AcrBootloader::File(boot))
+}
+
+pub fn acr_records(records: &Records) -> AcrRecords<'_> {
+    let [image, layout, production, debug, patch_location, patch_index] = records;
+    AcrRecords {
+        image,
+        layout,
+        production,
+        debug,
+        patch_location,
+        patch_index,
+    }
+}
+
+/// The bootloader file as its two records.
+pub fn boot_records(file: &[u8]) -> AcrBootloader<'_> {
+    AcrBootloader::Records {
+        header: &file[0x20..0x38],
+        image: &file[0x100..],
+    }
+}
+
+fn parse_records<'a>(records: &'a Records, boot: &'a [u8]) -> Result<AcrFirmware<'a>, Error> {
+    AcrFirmware::parse(
+        AcrUcode::Records(acr_records(records)),
+        AcrBootloader::File(boot),
+    )
+}
 
 /// The hash the generator builds from the Linux `AcrFirmware`.
 fn image_hash(acr: &AcrFirmware<'_>) -> u64 {
@@ -71,7 +103,7 @@ fn acr_images_match_linux() {
     assert!(image_v::PARSE[0] > image_v::PANIC);
     for (index, &linux) in image_v::PARSE.iter().enumerate() {
         let (ucode, boot) = acr_mutation(index);
-        let actual = AcrFirmware::parse(&ucode, &boot).map(|acr| image_hash(&acr));
+        let actual = parse(&ucode, &boot).map(|acr| image_hash(&acr));
         assert_result("parse", index, actual, linux);
     }
 }
@@ -83,28 +115,85 @@ fn stock_load_images_match_linux() {
     assert!(image_v::PARSE_STOCK[0] > image_v::PANIC);
     for (index, &linux) in image_v::PARSE_STOCK.iter().enumerate() {
         let (records, boot) = stock_mutation(index);
-        let [image, layout, production, debug, patch_location, patch_index] = &records;
-        let load = StockLoad {
-            image,
-            layout,
-            production,
-            debug,
-            patch_location,
-            patch_index,
-        };
-        let actual = AcrFirmware::parse_stock_load(&load, &boot).map(|acr| image_hash(&acr));
+        let actual = parse_records(&records, &boot).map(|acr| image_hash(&acr));
         assert_result("parse_stock_load", index, actual, linux);
     }
+}
+
+/// Load and unload images of all three R580 pairs, as files and as records, with the bootloader
+/// as a file and as records.
+#[test]
+fn r580_shapes_match_linux() {
+    let boot = acr_bootloader(5, 0x200);
+    let boots = [AcrBootloader::File(&boot), boot_records(&boot)];
+    assert_eq!(image_v::PAIRS.len(), PAIRS.len());
+    for (pair, linux) in image_v::PAIRS.iter().enumerate() {
+        for (records, linux) in pair_records(pair).iter().zip(linux) {
+            let file = acr_file(records);
+            let ucodes = [
+                AcrUcode::File(&file),
+                AcrUcode::Records(acr_records(records)),
+            ];
+            for (ucode, &linux) in ucodes.into_iter().zip(linux) {
+                for boot in boots {
+                    let acr = AcrFirmware::parse(ucode, boot).unwrap();
+                    assert_eq!(image_hash(&acr), linux, "pair {pair}");
+                    assert_eq!(acr.validate_dma(), Ok(()));
+                    assert_eq!(acr.image_size(), records[0].len());
+                }
+            }
+        }
+    }
+}
+
+/// Only the signature slot of an unload image changes, wherever its layout puts it.
+#[test]
+fn unload_images_change_only_in_the_signature_slot() {
+    for (pair, [_, shape]) in PAIRS.into_iter().enumerate() {
+        let [_, records] = pair_records(pair);
+        let acr = AcrFirmware::parse(
+            AcrUcode::Records(acr_records(&records)),
+            boot_records(&acr_bootloader(5, 0x200)),
+        )
+        .map(|acr| (acr.image_size(), acr.dmem()));
+        assert_eq!(acr, Ok((shape.bytes as usize, shape.data.0..shape.bytes)));
+        for (debug, signature) in [(false, &records[2]), (true, &records[3])] {
+            let boot = acr_bootloader(5, 0x200);
+            let acr = parse_records(&records, &boot).unwrap();
+            let mut output = records[0].clone();
+            acr.prepare_unload(debug, &mut output).unwrap();
+            let slot = shape.patch as usize..shape.patch as usize + 16;
+            assert_eq!(&output[slot.clone()], &signature[..]);
+            output[slot.clone()].copy_from_slice(&records[0][slot]);
+            assert_eq!(output, records[0]);
+        }
+    }
+}
+
+#[test]
+fn bad_bootloader_records_are_refused() {
+    let file = acr_bootloader(5, 0x200);
+    let ucode = acr_ucode(4);
+    let parse = |header, image| {
+        let boot = AcrBootloader::Records { header, image };
+        AcrFirmware::parse(AcrUcode::File(&ucode), boot).map(|acr| acr.boot_address)
+    };
+    let (header, image) = (&file[0x20..0x38], &file[0x100..]);
+    assert_eq!(parse(header, image), Ok(0xfd00));
+    assert_eq!(parse(&file[0x20..0x34], image), Err(Error::Invalid));
+    assert_eq!(parse(&file[0x20..0x3c], image), Err(Error::Invalid));
+    assert_eq!(parse(header, &image[1..]), Err(Error::Invalid));
+    assert_eq!(parse(&[0xff; 24], image), Err(Error::Invalid));
 }
 
 #[test]
 fn every_truncated_acr_file_is_refused() {
     let (ucode, boot) = acr_mutation(0);
     for len in 0..ucode.len() {
-        assert!(AcrFirmware::parse(&ucode[..len], &boot).is_err(), "{len}");
+        assert!(parse(&ucode[..len], &boot).is_err(), "{len}");
     }
     for len in 0..boot.len() {
-        assert!(AcrFirmware::parse(&ucode, &boot[..len]).is_err(), "{len}");
+        assert!(parse(&ucode, &boot[..len]).is_err(), "{len}");
     }
 }
 
@@ -121,7 +210,7 @@ fn a_signature_over_the_region_descriptor_is_refused() {
         (0x810, false),
     ] {
         ucode[0xa0..0xa4].copy_from_slice(&u32::to_le_bytes(patch));
-        let acr = AcrFirmware::parse(&ucode, &boot).unwrap();
+        let acr = parse(&ucode, &boot).unwrap();
         let (shadow, protected, size) = PLACEMENTS[0];
         let result = acr.prepare_load(shadow, protected, size, false, &mut output);
         assert_eq!(result.is_ok(), accepted, "{patch:#x}");

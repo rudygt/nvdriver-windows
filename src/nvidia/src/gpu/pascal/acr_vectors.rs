@@ -11,6 +11,9 @@ pub type Outcome = ((i32, i32, i32), usize, u64);
 /// Results of `cycle_cases`, in order.
 pub const CYCLE: &[(&str, Outcome)] = &[
     ("start_then_restore", ((0, 0, 0), 616376, 0x4b032061077fe6a4)),
+    ("r580_default_shapes", ((0, 0, 0), 625336, 0xbc411442ac63883a)),
+    ("r580_scratch_shapes", ((0, 0, 0), 623288, 0xfe91670b6888aee2)),
+    ("r580_display_shapes", ((0, 0, 0), 623800, 0xac632f925e0f76c1)),
     ("debug_fuse", ((0, 0, 0), 616376, 0x16c1e68971a3b833)),
     ("bus_master_was_off", ((0, 0, 0), 616375, 0x288504bca3554469)),
     ("graphics_held_in_reset", ((0, 0, 0), 616379, 0x189b2b70bd769bc1)),

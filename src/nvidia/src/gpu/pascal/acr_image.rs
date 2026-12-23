@@ -38,18 +38,44 @@ pub struct AcrFirmware<'a> {
     signature_offset: usize,
     production: &'a [u8],
     debug: &'a [u8],
-    stock_load: bool,
+    records: bool,
 }
 
-/// The six records of the ACR load image as the stock 580.178.04 driver carries them. Linux
-/// uses this form only together with the PMU WPR image, which is not ported.
-pub struct StockLoad<'a> {
+/// One ACR image as the R580 driver carries it, a load or an unload image, each record
+/// unpacked. Records may come from different bundles. (Linux `StockLoad`, which it uses for the
+/// default load image and only together with the PMU WPR image.)
+#[derive(Clone, Copy)]
+pub struct AcrRecords<'a> {
+    /// Tag 0x23.
     pub image: &'a [u8],
+    /// Tag 0x18: nine words, the load header of the linux-firmware file.
     pub layout: &'a [u8],
+    /// Tag 0x3d.
     pub production: &'a [u8],
+    /// Tag 0x39.
     pub debug: &'a [u8],
+    /// Tag 0x3b.
     pub patch_location: &'a [u8],
+    /// Tag 0x3a.
     pub patch_index: &'a [u8],
+}
+
+/// An ACR load or unload image. Segments, sizes and the signature slot come from its layout;
+/// no particular image size is assumed beyond the limits of [`AcrFirmware::validate_dma`].
+#[derive(Clone, Copy)]
+pub enum AcrUcode<'a> {
+    /// linux-firmware `acr/ucode_load.bin` or `acr/ucode_unload.bin`.
+    File(&'a [u8]),
+    Records(AcrRecords<'a>),
+}
+
+/// The bootloader of an ACR image.
+#[derive(Clone, Copy)]
+pub enum AcrBootloader<'a> {
+    /// linux-firmware `acr/bl.bin` or `acr/unload_bl.bin`.
+    File(&'a [u8]),
+    /// The R580 records with tags 0x12 (24 bytes, the header of the file) and 0x23.
+    Records { header: &'a [u8], image: &'a [u8] },
 }
 
 struct Container<'a> {
@@ -92,15 +118,20 @@ fn segment(start: u32, len: u32, image_len: usize) -> Result<Range<u32>, Error> 
     Ok(start..end)
 }
 
-fn parse_bootloader(data: &[u8]) -> Result<(&[u8], u32), Error> {
-    let boot = container(data, 24)?;
-    let address = u32_at(boot.header, 0)?
-        .checked_mul(256)
-        .ok_or(Error::Invalid)?;
+fn parse_bootloader(bootloader: AcrBootloader<'_>) -> Result<(&[u8], u32), Error> {
+    let (header, image) = match bootloader {
+        AcrBootloader::File(data) => {
+            let boot = container(data, 24)?;
+            (boot.header, boot.image)
+        }
+        AcrBootloader::Records { header, image } if header.len() == 24 => (header, image),
+        AcrBootloader::Records { .. } => return Err(Error::Invalid),
+    };
+    let address = u32_at(header, 0)?.checked_mul(256).ok_or(Error::Invalid)?;
     let code = slice(
-        boot.image,
-        u32_at(boot.header, 8)? as usize,
-        u32_at(boot.header, 12)? as usize,
+        image,
+        u32_at(header, 8)? as usize,
+        u32_at(header, 12)? as usize,
     )?;
     Ok((code, address))
 }
@@ -115,9 +146,17 @@ fn check_signature_slot(offset: usize, dmem: &Range<u32>) -> Result<(), Error> {
 }
 
 impl<'a> AcrFirmware<'a> {
-    /// Parses a linux-firmware `acr/ucode_load.bin` or `acr/ucode_unload.bin` with its
-    /// bootloader (`acr/bl.bin`, `acr/unload_bl.bin`).
-    pub fn parse(ucode: &'a [u8], bootloader: &'a [u8]) -> Result<Self, Error> {
+    /// Parses an image and its bootloader; the two may have different forms.
+    pub fn parse(ucode: AcrUcode<'a>, bootloader: AcrBootloader<'a>) -> Result<Self, Error> {
+        match ucode {
+            AcrUcode::File(file) => Self::parse_file(file, bootloader),
+            AcrUcode::Records(records) => Self::parse_records(&records, bootloader),
+        }
+    }
+
+    /// Linux `AcrFirmware::parse`.
+    #[inline(never)]
+    fn parse_file(ucode: &'a [u8], bootloader: AcrBootloader<'a>) -> Result<Self, Error> {
         let (bootloader, boot_address) = parse_bootloader(bootloader)?;
         let code = container(ucode, 32)?;
         let load = slice(
@@ -153,14 +192,14 @@ impl<'a> AcrFirmware<'a> {
             signature_offset,
             production: signature(8)?,
             debug: signature(0)?,
-            stock_load: false,
+            records: false,
         })
     }
 
-    /// Parses the raw records of the stock driver with the same SEC2 bootloader file. The
-    /// region descriptor and the boot descriptor differ from the linux-firmware form.
+    /// Linux `AcrFirmware::parse_stock_load`. The region descriptor (read mask 0xc, not 0xf)
+    /// and the boot descriptor (two more zero words) differ from the linux-firmware form.
     #[inline(never)]
-    pub fn parse_stock_load(load: &StockLoad<'a>, bootloader: &'a [u8]) -> Result<Self, Error> {
+    fn parse_records(load: &AcrRecords<'a>, bootloader: AcrBootloader<'a>) -> Result<Self, Error> {
         if load.layout.len() != 36
             || load.production.len() != SIGNATURE_BYTES
             || load.debug.len() != SIGNATURE_BYTES
@@ -194,7 +233,7 @@ impl<'a> AcrFirmware<'a> {
             signature_offset,
             production: load.production,
             debug: load.debug,
-            stock_load: true,
+            records: true,
         })
     }
 
@@ -269,7 +308,7 @@ impl<'a> AcrFirmware<'a> {
             (0x220, (protected >> 8) as u32),
             (0x224, (end >> 8) as u32),
             (0x228, 1),
-            (0x22c, if self.stock_load { 0xc } else { 0xf }),
+            (0x22c, if self.records { 0xc } else { 0xf }),
             (0x230, 0xc),
             (0x234, 2),
             (0x238, (shadow >> 8) as u32),
@@ -292,6 +331,11 @@ impl<'a> AcrFirmware<'a> {
     }
 
     /// Writes the unload image, otherwise unmodified, with the signature for this device.
+    ///
+    /// Linux ran only the linux-firmware image, whose data segment is the 0x100 bytes of the
+    /// signature. The default R580 image of GP104 has 0x510 zero bytes in front of its
+    /// signature, as if it expected a descriptor there like the load image; whether R580 fills
+    /// them is not known, and nothing is written there.
     pub fn prepare_unload(&self, debug_device: bool, output: &mut [u8]) -> Result<(), Error> {
         self.copy_signed_image(debug_device, output).map(|_| ())
     }
@@ -318,7 +362,7 @@ impl<'a> AcrFirmware<'a> {
 
     /// Size of [`Self::boot_descriptor`].
     pub const fn boot_descriptor_bytes(&self) -> usize {
-        if self.stock_load {
+        if self.records {
             MAX_DESCRIPTOR_BYTES
         } else {
             0x4c

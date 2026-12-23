@@ -93,46 +93,111 @@ pub const ACR_SECURE: (u32, u32) = (0x100, 0x500);
 pub const ACR_DATA: (u32, u32) = (0x600, 0x300);
 pub const ACR_PATCH: u32 = 0x650;
 
-/// `acr/ucode_load.bin` or `acr/ucode_unload.bin`.
-pub fn acr_ucode(seed: u64) -> Vec<u8> {
+/// An ACR image as its raw records: image, layout, production and debug signature, patch
+/// location, patch index.
+pub type Records = [Vec<u8>; 6];
+
+/// The segments of one ACR image and its signature slot.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub bytes: u32,
+    pub data: (u32, u32),
+    pub secure: (u32, u32),
+    /// The two words behind the secure segment, which nothing reads.
+    pub tail: [u32; 2],
+    pub patch: u32,
+}
+
+/// The small shape most cases use.
+pub const SMALL: Shape = Shape {
+    bytes: ACR_DATA.0 + ACR_DATA.1,
+    data: ACR_DATA,
+    secure: ACR_SECURE,
+    tail: [0, 0],
+    patch: ACR_PATCH,
+};
+
+const fn shape(bytes: u32, data: (u32, u32), secure_bytes: u32, patch: u32) -> Shape {
+    Shape {
+        bytes,
+        data,
+        secure: (0x100, secure_bytes),
+        tail: [0x100, 0],
+        patch,
+    }
+}
+
+/// The shapes (not the contents) of the three R580 load and unload pairs for GP104: default,
+/// scratch, display.
+pub const PAIRS: [[Shape; 2]; 3] = [
+    [
+        shape(17152, (0x2b00, 0x1000), 0x2a00, 0x3a20),
+        shape(5376, (0xf00, 0x600), 0xe00, 0x1410),
+    ],
+    [
+        shape(15616, (0x2600, 0xf00), 0x2500, 0x3410),
+        shape(2816, (0xa00, 0x100), 0x900, 0xa00),
+    ],
+    [
+        shape(16640, (0x2900, 0x1000), 0x2800, 0x3820),
+        shape(2816, (0xa00, 0x100), 0x900, 0xa00),
+    ],
+];
+
+pub fn acr_records(seed: u64, shape: Shape) -> Records {
     let mut rng = Rng(seed);
-    let image = rng.bytes((ACR_DATA.0 + ACR_DATA.1) as usize);
+    let Shape {
+        bytes,
+        data,
+        secure,
+        tail,
+        patch,
+    } = shape;
+    let image = rng.bytes(bytes as usize);
+    let signatures = [rng.bytes(16), rng.bytes(16)];
+    let mut layout = std::vec![0u8; 36];
+    let words = [
+        ACR_PLAIN.0,
+        ACR_PLAIN.1,
+        data.0,
+        data.1,
+        1,
+        secure.0,
+        secure.1,
+        tail[0],
+        tail[1],
+    ];
+    put_all(&mut layout, 0, &words);
+    let [debug, production] = signatures;
+    [
+        image,
+        layout,
+        production,
+        debug,
+        patch.to_le_bytes().to_vec(),
+        std::vec![0u8; 4],
+    ]
+}
+
+/// The same image as linux-firmware `acr/ucode_load.bin` or `acr/ucode_unload.bin`.
+pub fn acr_file(records: &Records) -> Vec<u8> {
+    let [image, layout, production, debug, patch_location, patch_index] = records;
     // Debug and production signature, patch location and index, load header.
-    let mut file = container(&[0x80, 16, 0x90, 16, 0xa0, 0xa4, 0xb0, 0x24], &image);
-    file[0x80..0xa0].copy_from_slice(&rng.bytes(32));
-    put_all(&mut file, 0xa0, &[ACR_PATCH, 0]);
-    put_all(&mut file, 0xb0, &acr_layout());
+    let mut file = container(&[0x80, 16, 0x90, 16, 0xa0, 0xa4, 0xb0, 0x24], image);
+    for (offset, bytes) in [
+        (0x80, debug),
+        (0x90, production),
+        (0xa0, patch_location),
+        (0xa4, patch_index),
+        (0xb0, layout),
+    ] {
+        file[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
     file
 }
 
-fn acr_layout() -> [u32; 9] {
-    [
-        ACR_PLAIN.0,
-        ACR_PLAIN.1,
-        ACR_DATA.0,
-        ACR_DATA.1,
-        1,
-        ACR_SECURE.0,
-        ACR_SECURE.1,
-        0,
-        0,
-    ]
-}
-
-/// The six raw records of the stock ACR load image: image, layout, production and debug
-/// signature, patch location, patch index.
-pub fn stock_load(seed: u64) -> [Vec<u8>; 6] {
-    let mut rng = Rng(seed);
-    let mut layout = std::vec![0u8; 36];
-    put_all(&mut layout, 0, &acr_layout());
-    [
-        rng.bytes((ACR_DATA.0 + ACR_DATA.1) as usize),
-        layout,
-        rng.bytes(16),
-        rng.bytes(16),
-        ACR_PATCH.to_le_bytes().to_vec(),
-        std::vec![0u8; 4],
-    ]
+pub fn acr_ucode(seed: u64) -> Vec<u8> {
+    acr_file(&acr_records(seed, SMALL))
 }
 
 fn ls_signature(rng: &mut Rng, falcon: u32) -> Vec<u8> {
@@ -191,6 +256,13 @@ pub fn scrubber_file(seed: u64, secure: u32) -> Vec<u8> {
     file
 }
 
+/// Load and unload image with the shapes of `PAIRS[pair]`.
+pub fn pair_records(pair: usize) -> [Records; 2] {
+    let [load, unload] = PAIRS[pair];
+    let seed = 40 + 2 * pair as u64;
+    [acr_records(seed, load), acr_records(seed + 1, unload)]
+}
+
 /// Every file of one chip, all synthetic.
 pub struct Files {
     pub fecs: GraphicsFiles,
@@ -204,6 +276,15 @@ pub struct Files {
 }
 
 impl Files {
+    /// With ACR images of the shape of `PAIRS[pair]`.
+    pub fn of(pair: Option<usize>) -> Self {
+        let mut files = Self::new();
+        if let Some(records) = pair.map(pair_records) {
+            [files.load, files.unload] = records.each_ref().map(acr_file);
+        }
+        files
+    }
+
     pub fn new() -> Self {
         Self {
             fecs: graphics_files(1, 2, 0x1234, 0x6fc),
@@ -303,9 +384,9 @@ pub fn acr_mutation(index: usize) -> (Vec<u8>, Vec<u8>) {
 pub const STOCK_MUTATIONS: usize = 300;
 
 /// Changed stock records and bootloader. The first one is unchanged.
-pub fn stock_mutation(index: usize) -> ([Vec<u8>; 6], Vec<u8>) {
+pub fn stock_mutation(index: usize) -> (Records, Vec<u8>) {
     let mut rng = Rng(0x570c + index as u64);
-    let (mut records, mut boot) = (stock_load(22), acr_bootloader(23, 0x100));
+    let (mut records, mut boot) = (acr_records(22, SMALL), acr_bootloader(23, 0x100));
     if index > 0 {
         match rng.below(8) {
             0 => mutate(&mut boot, 0..0x38, &mut rng),
@@ -473,6 +554,8 @@ pub struct Config {
     pub bus_fails: Option<u32>,
     /// The graphics part reset GR and FIFO before the teardown.
     pub graphics: bool,
+    /// ACR images with the shapes of this entry of [`PAIRS`]; `None`: the small ones.
+    pub pair: Option<usize>,
 }
 
 /// Errno of a failed bus-master operation.
@@ -508,6 +591,7 @@ impl Config {
             bad_vram: None,
             bus_fails: None,
             graphics: false,
+            pair: None,
         }
     }
 }
@@ -937,6 +1021,9 @@ fn case(name: &'static str, change: impl FnOnce(&mut Config)) -> (&'static str, 
 pub fn cycle_cases() -> Vec<(&'static str, Config)> {
     std::vec![
         case("start_then_restore", |_| {}),
+        case("r580_default_shapes", |c| c.pair = Some(0)),
+        case("r580_scratch_shapes", |c| c.pair = Some(1)),
+        case("r580_display_shapes", |c| c.pair = Some(2)),
         case("debug_fuse", |c| c.debug = true),
         case("bus_master_was_off", |c| c.bus_master = false),
         case("graphics_held_in_reset", |c| c.graphics = true),

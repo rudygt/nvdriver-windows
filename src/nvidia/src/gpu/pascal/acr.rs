@@ -39,7 +39,7 @@
 //! Not ported: the PMU branch (1 MiB region, PMU framebuffer and session, clock baseline).
 #![forbid(unsafe_code)]
 
-use super::acr_image::{AcrFirmware, ACR_CODE_BYTES, REGION_ALIGNMENT};
+use super::acr_image::{AcrBootloader, AcrFirmware, AcrUcode, ACR_CODE_BYTES, REGION_ALIGNMENT};
 use super::falcon::{
     bind_falcon_instance, bind_pmu_instance, engine_pmc_mask, masked_write, reset_falcon,
     run_falcon_bootloader, stage_falcon_bootloader, PMC_ENABLE, PMU, SEC2,
@@ -125,14 +125,14 @@ pub struct AcrInputs<'a> {
     pub fecs: GraphicsFirmware<'a>,
     pub gpccs: GraphicsFirmware<'a>,
     pub sec2: Sec2Firmware<'a>,
-    /// `acr/ucode_load.bin`
-    pub load: &'a [u8],
+    /// `acr/ucode_load.bin`, or an R580 load image.
+    pub load: AcrUcode<'a>,
     /// `acr/bl.bin`
-    pub load_bootloader: &'a [u8],
-    /// `acr/ucode_unload.bin`
-    pub unload: &'a [u8],
+    pub load_bootloader: AcrBootloader<'a>,
+    /// `acr/ucode_unload.bin`, or the R580 unload image of the same pair as `load`.
+    pub unload: AcrUcode<'a>,
     /// `acr/unload_bl.bin`
-    pub unload_bootloader: &'a [u8],
+    pub unload_bootloader: AcrBootloader<'a>,
 }
 
 fn buffer<B: HostBuffer>(bytes: usize) -> Result<B, Error> {

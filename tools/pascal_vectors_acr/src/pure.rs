@@ -64,6 +64,18 @@ const REFUSED: &str = "/// Linux refused the input.\npub const REFUSED: u64 = 0;
 const PANIC: &str =
     "/// Linux panicked on the input; the port must refuse it.\npub const PANIC: u64 = 1;\n\n";
 
+fn stock(records: &fixture::Records) -> StockLoad<'_> {
+    let [image, layout, production, debug, patch_location, patch_index] = records;
+    StockLoad {
+        image,
+        layout,
+        production,
+        debug,
+        patch_location,
+        patch_index,
+    }
+}
+
 pub fn image_vectors() -> String {
     let mut s = header("gp107_acr.rs AcrFirmware and gp107_firmware.rs validate_acr_dma");
     s.push_str(REFUSED);
@@ -87,22 +99,30 @@ pub fn image_vectors() -> String {
         "`stock_mutation` inputs through `AcrFirmware::parse_stock_load`.",
         (0..fixture::STOCK_MUTATIONS).map(|index| {
             let (records, boot) = fixture::stock_mutation(index);
-            let [image, layout, production, debug, patch_location, patch_index] = &records;
-            let load = StockLoad {
-                image,
-                layout,
-                production,
-                debug,
-                patch_location,
-                patch_index,
-            };
             guarded(|| {
-                AcrFirmware::parse_stock_load(&load, &boot)
+                AcrFirmware::parse_stock_load(&stock(&records), &boot)
                     .ok()
                     .map(|a| image_hash(&a))
             })
         }),
     );
+    s.push_str(
+        "/// Load and unload image of each of `PAIRS`: the hash of the file form, then of the\n\
+         /// records through `parse_stock_load`, which Linux itself uses for one of them only.\n\
+         pub const PAIRS: &[[[u64; 2]; 2]] = &[\n",
+    );
+    let boot = fixture::acr_bootloader(5, 0x200);
+    for pair in 0..fixture::PAIRS.len() {
+        let [load, unload] = fixture::pair_records(pair).map(|records| {
+            let file = fixture::acr_file(&records);
+            let file = image_hash(&AcrFirmware::parse(&file, &boot).unwrap());
+            let load = stock(&records);
+            let records = image_hash(&AcrFirmware::parse_stock_load(&load, &boot).unwrap());
+            format!("[{file:#018x}, {records:#018x}]")
+        });
+        writeln!(s, "    [{load}, {unload}],").unwrap();
+    }
+    s.push_str("];\n\n");
     s
 }
 
