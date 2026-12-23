@@ -21,6 +21,7 @@ use crate::gpu::MmioAccess;
 
 pub mod acr;
 pub mod acr_image;
+pub mod channel;
 pub mod falcon;
 pub mod flush_page;
 pub mod instance;
@@ -32,6 +33,7 @@ pub mod gr_buffers;
 pub mod gr_topology;
 pub mod instance;
 pub mod pramin;
+pub mod sec2_queue;
 pub mod sm_order;
 
 #[cfg(test)]
