@@ -9,6 +9,7 @@
 //! The staged file holds the 22 [`Gp10xRole`] records followed by the 21 [`Gp102Role`]
 //! records (the Linux `gp102-gr.fw` and `gp102-r580-l2.fw` packs); descriptors are unique
 //! across all five Linux packs, so one container answers every Linux lookup.
+//! With `--chip gp104` the file holds the 20 [`Gp104Role`] records instead.
 //!
 //! Layout, little endian:
 //!
@@ -212,6 +213,34 @@ impl<'a> Pack<'a> {
         }
     }
 
+    /// The record that fills a GP104 role, if present with the expected identity and size.
+    /// Roles outside [`Gp104Role::ALL`] never resolve, even if the container has the
+    /// GP102 record.
+    pub fn gp104(&self, role: Gp104Role) -> Option<Record<'a>> {
+        if !Gp104Role::ALL.contains(&role) {
+            return None;
+        }
+        self.role(role.spec())
+    }
+
+    /// Check a container staged with `--chip gp104`. This covers the bring-up without PMU
+    /// clock control, so [`Pack::validate_gp10x`] is not needed as well (and fails).
+    ///
+    /// While [`GP104_UNSUPPORTED`] is not empty this never returns `Ok`: a container with
+    /// every known record reports [`Gp104Error::Unsupported`].
+    pub fn validate_gp104(&self) -> Result<(), Gp104Error> {
+        if let Some(role) = Gp104Role::ALL
+            .iter()
+            .find(|role| self.gp104(**role).is_none())
+        {
+            return Err(Gp104Error::Missing(*role));
+        }
+        match GP104_UNSUPPORTED.first() {
+            Some(role) => Err(Gp104Error::Unsupported(*role)),
+            None => Ok(()),
+        }
+    }
+
     /// Look a role up the way nvdriver does (by descriptor, or by bundle and tag) and
     /// accept it only with the expected identity, header and stored size.
     fn role(&self, spec: RoleSpec) -> Option<Record<'a>> {
@@ -240,7 +269,7 @@ impl<'a> Pack<'a> {
     }
 }
 
-/// Identity of one GP10x or GP102 record in the Linux 580.178.04 packs.
+/// Identity of one GP10x, GP102 or GP104 record in the Linux 580.178.04 packs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoleSpec {
     pub name: &'static str,
@@ -620,6 +649,89 @@ impl Gp102Role {
     }
 }
 
+/// A record of the GP104 (GTX 1080, chip HAL 0x1f) path without PMU clock control: what the
+/// Linux `prepare_image` (`src/nvidia/kernel/gp107_firmware.rs` at aaeb3499) requests as
+/// `nvidia/gp104/{gr,sec2,acr}/*`, as R580 records.
+///
+/// Only the GR netlist and the two signatures are GP104's own. Their identity comes from
+/// nvdriver `tools/extract_gp10x_gr_firmware.py` and, for the netlist's stored size,
+/// `reports/gpu-packed-firmware-candidates.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gp104Role {
+    /// GR netlist 0x11484f8, laid out like [`Gp102Role::GrNetlist`].
+    GrNetlist,
+    FecsSig,
+    GpccsSig,
+    /// The same record as on every GP10x.
+    Gp10x(Gp10xRole),
+    /// The same record as on GP102.
+    Gp102(Gp102Role),
+}
+
+/// Roles the GP104 bring-up needs whose R580 records are not known, named by their GP102
+/// counterparts. nvdriver's `gp104-runtime` pack takes the unload image from bundles
+/// 0x11413c0 and 0x11410e8 instead of GP102's 0x1140dd8, without recorded contents. The
+/// scrubber bundle selected on GP104 is not recorded.
+pub const GP104_UNSUPPORTED: [Gp102Role; 12] = [
+    Gp102Role::AcrUnloadImage,
+    Gp102Role::AcrUnloadLayout,
+    Gp102Role::AcrUnloadSigProd,
+    Gp102Role::AcrUnloadSigDebug,
+    Gp102Role::AcrUnloadPatchLocation,
+    Gp102Role::AcrUnloadPatchIndex,
+    Gp102Role::ScrubberImage,
+    Gp102Role::ScrubberLayout,
+    Gp102Role::ScrubberPatchLocation,
+    Gp102Role::ScrubberPatchIndex,
+    Gp102Role::ScrubberSigDebug,
+    Gp102Role::ScrubberSigProd,
+];
+
+/// Why a container cannot start a GP104.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gp104Error {
+    /// The container lacks this record or holds it with another identity or size.
+    Missing(Gp104Role),
+    /// The GP104 counterpart of this GP102 role is not known; see [`GP104_UNSUPPORTED`].
+    Unsupported(Gp102Role),
+}
+
+impl Gp104Role {
+    /// All known roles, in the order `tools/stage_pascal_firmware.py --chip gp104` writes them.
+    pub const ALL: [Self; 20] = [
+        Self::Gp10x(Gp10xRole::AcrLoadImage),
+        Self::Gp10x(Gp10xRole::AcrLoadLayout),
+        Self::Gp10x(Gp10xRole::AcrLoadSigProd),
+        Self::Gp10x(Gp10xRole::AcrLoadSigDebug),
+        Self::Gp10x(Gp10xRole::AcrLoadPatchLocation),
+        Self::Gp10x(Gp10xRole::AcrLoadPatchIndex),
+        Self::Gp10x(Gp10xRole::Sec2LsImage),
+        Self::Gp10x(Gp10xRole::Sec2LsDesc),
+        Self::Gp10x(Gp10xRole::Sec2LsSig),
+        Self::Gp10x(Gp10xRole::AcrUnloadBlHeader),
+        Self::Gp10x(Gp10xRole::AcrUnloadBlCode),
+        Self::Gp102(Gp102Role::FecsBl),
+        Self::Gp102(Gp102Role::FecsBlDesc),
+        Self::Gp102(Gp102Role::GpccsBl),
+        Self::Gp102(Gp102Role::GpccsBlDesc),
+        Self::Gp102(Gp102Role::AcrBlCode),
+        Self::Gp102(Gp102Role::AcrBlHeader),
+        Self::GrNetlist,
+        Self::FecsSig,
+        Self::GpccsSig,
+    ];
+
+    pub const fn spec(self) -> RoleSpec {
+        match self {
+            Self::GrNetlist => spec("gr_netlist", 0x11484f8, 0, 0, 0xb, 90552, 34136),
+            Self::FecsSig => spec("fecs_sig", 0x1148cc0, 0, 0, 0x2, 192, 192),
+            Self::GpccsSig => spec("gpccs_sig", 0x1149e60, 0, 0, 0x2, 192, 192),
+            Self::Gp10x(role) => role.spec(),
+            Self::Gp102(role) => role.spec(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -988,6 +1100,119 @@ mod tests {
         assert!(pack.gp102(Gp102Role::ScrubberSigProd).is_none());
         assert!(pack.gp102(Gp102Role::ScrubberSigDebug).is_some());
         assert_eq!(pack.validate_gp102(), Err(Gp102Role::ScrubberSigProd));
+    }
+
+    fn gp104_specs() -> Vec<RoleSpec> {
+        Gp104Role::ALL.iter().map(|role| role.spec()).collect()
+    }
+
+    #[test]
+    fn gp104_role_table_is_consistent() {
+        let specs = gp104_specs();
+        for (index, s) in specs.iter().enumerate() {
+            assert_eq!(
+                s.flags & 1 == 0,
+                s.stored_size == s.decoded_size,
+                "{}",
+                s.name
+            );
+            for o in &specs[..index] {
+                assert_ne!(o.descriptor, s.descriptor, "{}", s.name);
+                assert_ne!(o.name, s.name);
+            }
+        }
+        // Three records are GP104's own; the GP102 ones they replace are not shared.
+        let gp102 = pascal_specs();
+        let own: Vec<u32> = specs
+            .iter()
+            .map(|s| s.descriptor)
+            .filter(|d| gp102.iter().all(|g| g.descriptor != *d))
+            .collect();
+        assert_eq!(own, [0x11484f8, 0x1148cc0, 0x1149e60]);
+        for role in [
+            Gp102Role::GrNetlist,
+            Gp102Role::FecsSig,
+            Gp102Role::GpccsSig,
+        ] {
+            assert!(!Gp104Role::ALL.contains(&Gp104Role::Gp102(role)));
+        }
+        for role in GP104_UNSUPPORTED {
+            assert!(!Gp104Role::ALL.contains(&Gp104Role::Gp102(role)));
+        }
+    }
+
+    /// The staging tool and this table must name the same records in the same order.
+    #[test]
+    fn gp104_roles_match_the_staging_tool() {
+        let tool = include_str!("../../../../tools/stage_pascal_firmware.py");
+        let own = tool.split_once("GP104_ONLY: Tuple").unwrap().1;
+        let shared = tool.split_once("GP104_SHARED = (").unwrap().1;
+        let shared = shared.split_once("\n)").unwrap().0;
+        let names: Vec<&str> = shared.split('"').skip(1).step_by(2).collect();
+        let specs = gp104_specs();
+        assert_eq!(
+            names,
+            specs[..17].iter().map(|s| s.name).collect::<Vec<_>>()
+        );
+        for (s, line) in specs[17..].iter().zip(own.split("Role(").skip(1)) {
+            let expected = std::format!(
+                "\"{}\", \"gp104-runtime\", {:#x}, {}, {}, {:#x}, {}, {},",
+                s.name,
+                s.descriptor,
+                s.bundle,
+                s.tag,
+                s.flags,
+                s.decoded_size,
+                s.stored_size
+            );
+            assert!(line.starts_with(&expected), "{expected} vs {line}");
+        }
+    }
+
+    #[test]
+    fn gp104_container_resolves_but_is_refused_while_roles_are_unsupported() {
+        let bytes = synthetic(&gp104_specs());
+        let pack = Pack::parse(&bytes).unwrap();
+        for role in Gp104Role::ALL {
+            assert_eq!(pack.gp104(role).unwrap().descriptor, role.spec().descriptor);
+        }
+        assert_eq!(
+            pack.validate_gp104(),
+            Err(Gp104Error::Unsupported(Gp102Role::AcrUnloadImage))
+        );
+        // It is not a GP102 container.
+        assert_eq!(pack.validate_gp102(), Err(Gp102Role::GrNetlist));
+    }
+
+    #[test]
+    fn gp104_validation_reports_missing_or_altered_roles() {
+        // A GP102 container has the shared records and none of GP104's own.
+        let bytes = synthetic(&pascal_specs());
+        let pack = Pack::parse(&bytes).unwrap();
+        assert_eq!(
+            pack.validate_gp104(),
+            Err(Gp104Error::Missing(Gp104Role::GrNetlist))
+        );
+        // The GP102 unload image is present, but not offered as GP104's.
+        let unload = Gp102Role::AcrUnloadImage;
+        assert!(pack.gp102(unload).is_some());
+        assert!(pack.gp104(Gp104Role::Gp102(unload)).is_none());
+
+        for (index, role) in Gp104Role::ALL.into_iter().enumerate() {
+            let mut specs = gp104_specs();
+            specs.remove(index);
+            let bytes = synthetic(&specs);
+            let pack = Pack::parse(&bytes).unwrap();
+            assert_eq!(pack.validate_gp104(), Err(Gp104Error::Missing(role)));
+        }
+        let mut specs = gp104_specs();
+        specs[17].stored_size -= 1;
+        let bytes = synthetic(&specs);
+        let pack = Pack::parse(&bytes).unwrap();
+        assert_eq!(
+            pack.validate_gp104(),
+            Err(Gp104Error::Missing(Gp104Role::GrNetlist))
+        );
     }
 
     /// Parses a container staged by `tools/stage_pascal_firmware.py` from a real
