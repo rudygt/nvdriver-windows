@@ -16,8 +16,10 @@
 
 use crate::gpu::MmioAccess;
 
+pub mod acr;
 pub mod acr_image;
 pub mod falcon;
+pub mod flush_page;
 pub mod instance;
 pub mod pramin;
 pub mod wpr;
@@ -29,6 +31,12 @@ mod acr_image_tests;
 #[cfg(test)]
 #[rustfmt::skip]
 mod acr_image_vectors;
+#[cfg(test)]
+mod acr_tests;
+#[cfg(test)]
+#[rustfmt::skip]
+#[allow(clippy::type_complexity)]
+mod acr_vectors;
 #[cfg(test)]
 mod falcon_tests;
 #[cfg(test)]
@@ -62,6 +70,8 @@ pub const YIELD_US: u32 = 1000;
 pub enum Error {
     /// `-EIO` (-5): a PRI error read back, a readback mismatch or a firmware refusal.
     Io,
+    /// `-ENOMEM` (-12): a host buffer or DMA page could not be allocated.
+    NoMemory,
     /// `-EBUSY` (-16).
     Busy,
     /// `-ENODEV` (-19): an engine is missing from the device table.
@@ -77,6 +87,7 @@ impl Error {
     pub const fn errno(self) -> i32 {
         match self {
             Self::Io => -5,
+            Self::NoMemory => -12,
             Self::Busy => -16,
             Self::NoDevice => -19,
             Self::Invalid => -22,
