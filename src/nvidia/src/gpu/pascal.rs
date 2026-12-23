@@ -8,6 +8,9 @@
 //!
 //! The ACR step ([`acr`], [`acr_image`], [`wpr`], [`vpr_scrub`], [`flush_page`]) comes from the
 //! later commit aaeb3499, which also ran a GTX 1080 (`GP104`) on Linux.
+//! The graphics engine modules ([`context`], [`channel`], [`gr`], [`gr_topology`], [`sm_order`],
+//! [`sec2_queue`]) come from the later Linux commit aaeb3499, which ran on a GTX 1080 (`GP104`);
+//! start with [`context`] for the order of use.
 //!
 //! Nothing in this module is wired into `DxgkDdiStartDevice` yet: a GP102 StartDevice still
 //! fails closed with `STATUS_NOT_SUPPORTED`. No claim about stock `nvlddmkm.sys` (582.78)
@@ -22,6 +25,7 @@ use crate::gpu::MmioAccess;
 pub mod acr;
 pub mod acr_image;
 pub mod channel;
+pub mod context;
 pub mod falcon;
 pub mod flush_page;
 pub mod instance;
