@@ -343,6 +343,8 @@ fn probe_d3dkmt_rm_control_inline(
 }
 
 mod compare;
+mod identity;
+mod selection;
 
 fn open_admin() -> Handle {
     let path: Vec<u16> = "\\\\.\\NvAdminDevice\0".encode_utf16().collect();
@@ -759,32 +761,70 @@ fn main() {
         std::process::exit(rc);
     }
 
-    println!("=== Wave 14 Live Read-Only Wire Probe v2 (Stock 621.01 RTX 5090) ===");
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let capture = args.first().is_some_and(|a| a == "--capture-identity");
+    if capture {
+        args.remove(0);
+    }
+    let opts = selection::Options::parse(args.iter().map(String::as_str));
+    let result = if capture {
+        opts.and_then(|o| match o.device {
+            Some(device) if !o.list_only => identity::run(device),
+            _ => Err("--capture-identity needs only --pci-id 10de:xxxx".into()),
+        })
+    } else {
+        opts.and_then(run)
+    };
+    if let Err(e) = result {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+}
 
-    // Probe NvAdminDevice first (also gives us live adapter_id)
-    let _admin_adapter_id = probe_nv_admin_device();
-
+fn run(opts: selection::Options) -> Result<(), String> {
     let mut enum_req = D3dkmtEnumAdapters2 {
         num_adapters: 0,
         _pad: 0,
         p_adapters: core::ptr::null_mut(),
     };
     let st = unsafe { D3DKMTEnumAdapters2(&mut enum_req) };
-    if st != 0 {
-        eprintln!("D3DKMTEnumAdapters2(count) failed: 0x{:08x}", st as u32);
-        return;
+    if st != 0 || !(1..=64).contains(&enum_req.num_adapters) {
+        return Err(format!(
+            "invalid WDDM adapter count {} (status {st:#x})",
+            enum_req.num_adapters
+        ));
     }
     let mut adapters = vec![D3dkmtAdapterInfo::default(); enum_req.num_adapters as usize];
     enum_req.p_adapters = adapters.as_mut_ptr();
     let st = unsafe { D3DKMTEnumAdapters2(&mut enum_req) };
-    if st != 0 {
-        eprintln!("D3DKMTEnumAdapters2(list) failed: 0x{:08x}", st as u32);
-        return;
-    }
-
-    let mut nv_adapter = None;
+    let count = enum_req.num_adapters as usize;
+    let result = if st == 0 && count <= adapters.len() {
+        inspect(&adapters[..count], opts)
+    } else {
+        Err(format!(
+            "D3DKMTEnumAdapters2(list) failed (status {st:#x}, count {count})"
+        ))
+    };
+    // Enumeration opens handles even in inventory mode. Release them on selection errors too.
     for a in &adapters {
+        if a.h_adapter != 0 {
+            let close = D3dkmtCloseAdapter {
+                h_adapter: a.h_adapter,
+            };
+            unsafe {
+                let _ = D3DKMTCloseAdapter(&close);
+            }
+        }
+    }
+    result
+}
+
+fn inspect(adapters: &[D3dkmtAdapterInfo], opts: selection::Options) -> Result<(), String> {
+    let mut inventory = Vec::with_capacity(adapters.len());
+    for (index, a) in adapters.iter().enumerate() {
         if a.h_adapter == 0 {
+            eprintln!("[{index}] missing adapter handle");
+            inventory.push(None);
             continue;
         }
         let mut ids = D3dkmtPhysicalAdapterDeviceIds::default();
@@ -794,22 +834,43 @@ fn main() {
                 size_of::<D3dkmtPhysicalAdapterDeviceIds>(),
             )
         };
-        let _ = query_adapter_info_raw(a.h_adapter, 31, id_bytes);
-        if ids.vendor_id == 0x10DE {
-            nv_adapter = Some((a.h_adapter, ids.device_id));
-            break;
+        let status = query_adapter_info_raw(a.h_adapter, 31, id_bytes);
+        if status != 0 {
+            eprintln!("[{index}] physical adapter IDs unavailable (status {status:#x})");
+            inventory.push(None);
+            continue;
         }
+        println!(
+            "[{index}] {:04x}:{:04x} subsystem={:04x}:{:04x} luid={:08x}{:08x}",
+            ids.vendor_id,
+            ids.device_id,
+            ids.sub_vendor_id,
+            ids.sub_system_id,
+            a.luid_high,
+            a.luid_low
+        );
+        inventory.push(Some((ids.vendor_id, ids.device_id)));
     }
 
-    let Some((h_adapter, detected_dev_id)) = nv_adapter else {
-        eprintln!("No NVIDIA (0x10DE) WDDM adapter found");
-        return;
+    let Some(index) = opts.select(&inventory)? else {
+        return Ok(());
     };
-    println!(
-        "Matched NVIDIA WDDM adapter: h_adapter=0x{h_adapter:x}, device_id=0x{detected_dev_id:04x}"
-    );
+    let (_, device) = inventory[index].ok_or("missing selected adapter IDs")?;
+    println!("Matched [{index}] 10de:{device:04x}");
+    if opts.list_only {
+        return Ok(());
+    }
 
-    // Create a WDDM device handle on the RTX 5090 so D3DKMTEscape has a valid hDevice!
+    // NvAdminDevice enumerates independently and currently picks its first adapter.
+    // Never use that route to satisfy an explicit WDDM selection.
+    if opts.device.is_none() {
+        probe_nv_admin_device();
+    }
+    probe_wddm(adapters[index].h_adapter, device);
+    Ok(())
+}
+
+fn probe_wddm(h_adapter: u32, detected_dev_id: u32) {
     let mut dev = D3dkmtCreateDevice {
         h_adapter: u64::from(h_adapter),
         flags: 0,
@@ -1009,16 +1070,6 @@ fn main() {
         let destroy = D3dkmtDestroyDevice { h_device };
         unsafe {
             let _ = D3DKMTDestroyDevice(&destroy);
-        }
-    }
-    for a in &adapters {
-        if a.h_adapter != 0 {
-            let close = D3dkmtCloseAdapter {
-                h_adapter: a.h_adapter,
-            };
-            unsafe {
-                let _ = D3DKMTCloseAdapter(&close);
-            }
         }
     }
 }

@@ -4,6 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 21:00 UTC · GP104 stock identity recorded on 560.94
+
+- Bare metal, stock 560.94, Windows 10.0.26300. After a reboot the ASUS GTX 1080 (`10de:1b80`, `1043:85aa`) is Code 0 and visible to WDDM. The Code 43 state in the entry below no longer applies.
+- New `live-wire-probe --capture-identity --pci-id 10de:1b80`: read-only RM queries that print only after `BUS_GET_PCI_INFO` returns the requested device. `[O]` name `NVIDIA GeForce GTX 1080`, short name `GP104-A`, arch `0x130`/`0x4`/`0xa1`/`0x1`, BAR sizes 16/256/32 MiB, 10 engines, 51 classes. Two runs matched. The absent `10de:1bb3` exited 2 with nothing recorded.
+- All 23 Windows probe tests passed. Clippy 1.100 reports existing lints in `compare.rs`, `observe_private.rs` and `cpu_sample.rs`, none in the new file. `tools/validate_all.ps1` was not run. No nvdriver kernel module was loaded.
+
+## 2026-12-23 19:49 UTC · GP104 WDDM inventory only
+
+- Local branch `pascal/gp104-inventory` based on `140f1220215e61513f0651b509bcf7305d8e13f6` plus local probe changes. Windows 10.0.26300.0, installed NVIDIA 560.94. PnP reports ASUS GTX 1080 10de:1b80 (Code 43), RTX 4070 Ti SUPER 10de:2705 and Radeon 1002:164e (both Code 0).
+- Windows GNU debug `live-wire-probe.exe` SHA-256 `04f49602a045b0bb19d04f38d5abef6a56ce610b64b370b249fdd7a8f2b31bf7`. User-mode `--list-adapters` only, with and without a PCI filter. No experimental kernel module, device creation, NvAdmin, escape, firmware or driver changes.
+- WDDM reported 10de:2705, 1002:164e and 1414:008c. The explicit 10de:1b80 inventory check exited 2 with no match. The 10de:2705 control exited 0 with one match.
+- Workspace tests, Clippy, offline miniport tests and all 21 Windows probe tests passed. The cross-built MSVC-target kernel image passed the PE checker using LLVM 18 and repository import definitions. No native Windows validation script run or kernel load.
+- Follow-up for GP104 bring-up. In `src/nvidia/src/rmapi/controls.rs`, `chip_specs` selects Tesla P4 (1bb3) for GP104 and `handle_bus_pci_info` has a fixed subsystem ID. Check both boards against stock snapshots before changing the mapping. Preserve P4 coverage when passing the PCI identity through the control path.
+
 ## 2026-12-23 06:00 UTC · Paired suite on `20.0.16.2520` published; `20.0.16.2521` bugchecks at boot
 
 - VM run, full paired suite on `20.0.16.2520` (`.sys` SHA-256 `4B1A21368CEC35E4798AD4924E92FB66B663B401ED69908652285F5CB7E3C709`), cold boot `2026-12-23T00:00:16` guest time, warm-up + 3 scored runs, no display/driver/application events, `LogonUI` 0. Medians vs. stock `32.0.16.2147` (pass of 2026-12-22): Cyberpunk 70.79 FPS (1.048×), Wukong 101 FPS (0.835×), Steel Nomad 12,585 (0.890×), Solar Bay Extreme DX12 43,854 (0.852×). `compare_cyberpunk.py`: 58 fields matched. Results in `perf/results/2026-12-23/nvdriver-E.json`; README, chart and `perf/scoreboard.md` updated.

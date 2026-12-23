@@ -316,6 +316,43 @@ mod tests {
     }
 
     #[test]
+    fn gtx_1080_gp104_is_identified_but_has_no_live_start_path() {
+        // Synthetic BOOT42. PCI subsystem IDs from the ASUS Strix and the
+        // nvdriver Linux docs/FIELD-REPORT-gtx-1080-gp104.md Founders Edition.
+        let gp104 = Mmio {
+            boot42: 0x134 << 20,
+        };
+        for subsystem in [0x85aa_1043u32, 0x119e_10de] {
+            let mut header = [0u8; 256];
+            header[..4].copy_from_slice(&0x1b80_10deu32.to_le_bytes());
+            header[0x2c..0x30].copy_from_slice(&subsystem.to_le_bytes());
+            let pci = crate::gpu::startup::PciIdentity::from_header(&header);
+            assert_eq!(pci.subsystem, (subsystem >> 16) as u16);
+            let mut adapter = GpuAdapter::new_added();
+            let id = adapter
+                .start_with_pci(
+                    BAR0,
+                    PciResourceBar::default(),
+                    PciResourceBar::default(),
+                    &gp104,
+                    Some(&header),
+                )
+                .unwrap();
+            assert_eq!(adapter.pci_device_id, 0x1b80);
+            assert_eq!(id.boot_id.chip_id, 0x134);
+            assert_eq!(id.arch_family, ArchFamily::Pascal);
+            assert_eq!(id.gsp_firmware, None);
+            let (buf, n) = line(&id);
+            assert_eq!(
+                &buf[..n],
+                b"Pascal GP104 (chip_id 0x134) not yet supported: no pre-GSP StartDevice path; failing StartDevice"
+            );
+            adapter.stop();
+            assert_eq!(adapter.lifecycle, AdapterLifecycle::Stopped);
+        }
+    }
+
+    #[test]
     fn gp102_probe_is_refused_with_named_klog_line_and_unwinds() {
         let mut adapter = GpuAdapter::new_added();
         let id = adapter
