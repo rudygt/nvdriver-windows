@@ -1,0 +1,17 @@
+[package]
+name = "pascal-vectors-acr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+exclude = ["linux-src"]
+
+[dependencies]
+nv-rs-core = { path = "linux-src/src/nvidia" }
+nv-rs-abi = { path = "linux-src/src/common/abi" }
+
+# As the Linux module is built; the harness catches the panics.
+[profile.release]
+overflow-checks = true
+debug-assertions = true
