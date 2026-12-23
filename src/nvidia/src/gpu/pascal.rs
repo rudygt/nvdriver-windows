@@ -6,11 +6,10 @@
 //! functions only need BAR0 register I/O, a clock and PRAMIN, so they move here behind
 //! [`crate::gpu::MmioAccess`] and [`crate::platform`] with the same register sequences.
 //!
-//! The ACR step ([`acr`], [`acr_image`], [`wpr`], [`vpr_scrub`], [`flush_page`]) comes from the
-//! later commit aaeb3499, which also ran a GTX 1080 (`GP104`) on Linux.
-//! The graphics engine modules ([`context`], [`channel`], [`gr`], [`gr_topology`], [`sm_order`],
-//! [`sec2_queue`]) come from the later Linux commit aaeb3499, which ran on a GTX 1080 (`GP104`);
-//! start with [`context`] for the order of use.
+//! The ACR step ([`acr`], [`acr_image`], [`wpr`], [`vpr_scrub`], [`flush_page`]) and the graphics
+//! engine ([`context`], [`channel`], [`gr`], [`gr_topology`], [`sm_order`], [`sec2_queue`]) come
+//! from the later commit aaeb3499, which also ran a GTX 1080 (`GP104`) on Linux. Start with
+//! [`acr`] and [`context`] for the order of use.
 //!
 //! Nothing in this module is wired into `DxgkDdiStartDevice` yet: a GP102 StartDevice still
 //! fails closed with `STATUS_NOT_SUPPORTED`. No claim about stock `nvlddmkm.sys` (582.78)
@@ -28,10 +27,6 @@ pub mod channel;
 pub mod context;
 pub mod falcon;
 pub mod flush_page;
-pub mod instance;
-pub mod pramin;
-pub mod vpr_scrub;
-pub mod wpr;
 pub mod gr;
 pub mod gr_buffers;
 pub mod gr_topology;
@@ -39,6 +34,8 @@ pub mod instance;
 pub mod pramin;
 pub mod sec2_queue;
 pub mod sm_order;
+pub mod vpr_scrub;
+pub mod wpr;
 
 #[cfg(test)]
 mod acr_fixture;
@@ -81,6 +78,8 @@ mod pramin_vectors;
 #[cfg(test)]
 pub(crate) mod replay;
 #[cfg(test)]
+mod sm_order_tests;
+#[cfg(test)]
 mod vpr_scrub_tests;
 #[cfg(test)]
 #[rustfmt::skip]
@@ -89,7 +88,6 @@ mod vpr_scrub_vectors;
 #[cfg(test)]
 #[rustfmt::skip]
 mod wpr_vectors;
-mod sm_order_tests;
 
 /// Stands in for Linux `nv_rs_os_schedule_tick` (`schedule_timeout(1)`, one jiffy) inside
 /// the time-based polls. Only the wait granularity depends on it; the deadlines are absolute.
