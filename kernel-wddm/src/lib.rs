@@ -13,6 +13,7 @@ pub mod hw_exec;
 mod intrinsics;
 pub mod klog;
 pub mod nt;
+pub mod pascal_platform;
 pub mod pci;
 pub mod process_exit;
 pub mod sync;

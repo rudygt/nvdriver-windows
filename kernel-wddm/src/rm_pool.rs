@@ -43,7 +43,7 @@ impl Buffer {
         }
     }
 
-    pub(super) fn nonpaged(bytes: usize) -> Option<Self> {
+    pub(crate) fn nonpaged(bytes: usize) -> Option<Self> {
         if unsafe { KeGetCurrentIrql() } > 2 {
             return None;
         }

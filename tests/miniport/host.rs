@@ -53,6 +53,8 @@ std::thread_local! {
     static TEST_IRQL: core::cell::Cell<Kirql> = const {core::cell::Cell::new(0)};
     static FAIL_AT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static BALANCE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
+    static WAITS: core::cell::RefCell<Option<std::vec::Vec<HostWait>>> = const { core::cell::RefCell::new(None) };
+    static DELAY_EARLY: core::cell::Cell<i64> = const { core::cell::Cell::new(0) };
 }
 
 pub fn set_ticks(value: i64) {
@@ -225,11 +227,50 @@ extern "system" fn KeGetCurrentIrql() -> Kirql {
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn KeStallExecutionProcessor(_: u32) {}
+extern "system" fn KeStallExecutionProcessor(us: u32) {
+    assert!(us <= 50, "stall of {us} us");
+    record_wait(HostWait::Stall(us), i64::from(us) * 10);
+}
 
 #[unsafe(no_mangle)]
-extern "system" fn KeDelayExecutionThread(_: i8, _: u8, _: *const i64) -> crate::nt::NtStatusRaw {
+unsafe extern "system" fn KeDelayExecutionThread(
+    _: i8,
+    _: u8,
+    interval: *const i64,
+) -> crate::nt::NtStatusRaw {
+    if WAITS.with_borrow(Option::is_some) {
+        assert!(TEST_IRQL.get() <= crate::nt::APC_LEVEL);
+        let interval = unsafe { interval.read() };
+        assert!(interval < 0, "absolute delay");
+        let early = DELAY_EARLY.replace(0);
+        record_wait(HostWait::Delay(interval), -interval - early);
+    }
     0
+}
+
+/// A processor stall in microseconds or a thread delay in (negative) 100 ns units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostWait {
+    Stall(u32),
+    Delay(i64),
+}
+
+// While a test records waits, they advance its 10 MHz performance counter.
+fn record_wait(wait: HostWait, ticks: i64) {
+    WAITS.with_borrow_mut(|waits| {
+        if let Some(waits) = waits {
+            waits.push(wait);
+            TEST_TICKS.set(TEST_TICKS.get() + ticks);
+        }
+    });
+}
+/// Record this thread's waits. The first delay ends `early` counter ticks too soon.
+pub fn waits_begin(early: i64) {
+    DELAY_EARLY.set(early);
+    WAITS.set(Some(std::vec::Vec::new()));
+}
+pub fn waits_end() -> std::vec::Vec<HostWait> {
+    WAITS.take().unwrap()
 }
 
 #[unsafe(no_mangle)]
