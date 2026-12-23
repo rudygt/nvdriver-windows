@@ -200,6 +200,14 @@ impl MmioAccess for Card {
         if offset == SEC2 + 0x3c0 {
             self.glue.borrow_mut().queue = false;
         }
+        // FIFO, the channel table and GR do not answer while they are held in reset.
+        if matches!(offset, 0x2000..0x3000 | 0x40_0000..0x60_0000 | 0x80_0000..0x80_1000) {
+            assert_eq!(
+                self.enables() & GRAPHICS_ENABLE,
+                GRAPHICS_ENABLE,
+                "write to {offset:#x} in reset"
+            );
+        }
         if offset == PMC_ENABLE {
             value |= self.enables() & self.glue.borrow().stuck_enable;
         }
