@@ -60,6 +60,13 @@ mod falcon_tests;
 #[allow(clippy::type_complexity)]
 mod falcon_vectors;
 #[cfg(test)]
+mod gr_model;
+#[cfg(test)]
+mod gr_tests;
+#[cfg(test)]
+#[rustfmt::skip]
+mod gr_vectors;
+#[cfg(test)]
 mod instance_tests;
 #[cfg(test)]
 #[rustfmt::skip]
