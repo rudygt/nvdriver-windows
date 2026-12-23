@@ -308,6 +308,8 @@ struct Countdown {
 #[derive(Clone)]
 pub struct Model {
     board: Board,
+    /// VRAM address of the reservation, [`SCRATCH`] unless [`Model::at`] moved it.
+    base: u64,
     regs: HashMap<u32, u32>,
     countdowns: HashMap<u32, Countdown>,
     vram: Rc<Vec<u32>>,
@@ -401,6 +403,7 @@ impl Model {
         }
         Self {
             board: board.clone(),
+            base: SCRATCH,
             regs,
             countdowns: HashMap::new(),
             vram: Rc::new(Vec::new()),
@@ -430,6 +433,19 @@ impl Model {
     pub fn with_vram(mut self) -> Self {
         self.vram = Rc::new(std::vec![DIRTY; VRAM_BYTES / 4]);
         self
+    }
+
+    /// Moves the reservation, for the test that joins this model with the ACR one.
+    #[allow(dead_code)]
+    pub fn at(mut self, base: u64) -> Self {
+        self.base = base;
+        self
+    }
+
+    /// Whether the reservation holds what it held before the bring-up.
+    #[allow(dead_code)]
+    pub fn vram_is_original(&self) -> bool {
+        self.overlay.is_empty() && self.vram.iter().all(|&word| word == DIRTY)
     }
 
     pub fn recording(mut self) -> Self {
@@ -512,7 +528,7 @@ impl Model {
     // VRAM
 
     pub fn vram(&mut self, address: u64) -> u32 {
-        let index = (address.wrapping_sub(SCRATCH) / 4) as usize;
+        let index = (address.wrapping_sub(self.base) / 4) as usize;
         if let Some(value) = self.overlay.get(&index) {
             return *value;
         }
@@ -525,8 +541,8 @@ impl Model {
         }
     }
 
-    fn store(&mut self, address: u64, value: u32) {
-        let index = (address.wrapping_sub(SCRATCH) / 4) as usize;
+    pub fn store(&mut self, address: u64, value: u32) {
+        let index = (address.wrapping_sub(self.base) / 4) as usize;
         if index >= self.vram.len() {
             self.outside += 1;
         } else if let Some(vram) = Rc::get_mut(&mut self.vram) {

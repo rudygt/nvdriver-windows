@@ -64,7 +64,7 @@ pub const ACR_VRAM_BYTES: u64 =
 /// high bound, 4 and 5 the second's, in bits 31:8 in units of 64 KiB.
 pub const WPR_INDEX: u32 = 0x10_0cd4;
 /// SEC2 in the type field of the PTOP device table.
-const TOP_SEC2: u32 = 0x0d;
+pub(super) const TOP_SEC2: u32 = 0x0d;
 /// The high bound names the last 128 KiB unit of a region.
 const WPR_UNIT: u64 = 0x20000;
 const DEBUG_DEVICE: u32 = 1 << 20;

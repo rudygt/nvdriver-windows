@@ -79,7 +79,7 @@ impl PraminLock for Gpu {
     }
 }
 
-fn error(errno: i32) -> Error {
+pub(super) fn error(errno: i32) -> Error {
     [
         Error::Io,
         Error::NoMemory,
@@ -103,14 +103,14 @@ impl BusMaster for Gpu {
 }
 
 /// The flush page; dropping it is the event `F`, as releasing it is on Linux.
-struct Page {
+pub(super) struct Page {
     gpu: Gpu,
     phys: u64,
     bytes: Vec<u8>,
 }
 
 impl Page {
-    fn allocate(gpu: &Gpu) -> Result<Self, Error> {
+    pub(super) fn allocate(gpu: &Gpu) -> Result<Self, Error> {
         let phys = gpu.with(|d| d.allocate_page()).map_err(error)?;
         Ok(Self {
             gpu: gpu.clone(),
@@ -143,7 +143,7 @@ std::thread_local! {
     static ALLOCATIONS_LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
-struct Buffer(Vec<u8>);
+pub(super) struct Buffer(Vec<u8>);
 
 impl HostBuffer for Buffer {
     fn zeroed(bytes: usize) -> Result<Self, AllocError> {
@@ -174,7 +174,7 @@ fn graphics(files: &[Vec<u8>; 4]) -> GraphicsFirmware<'_> {
     }
 }
 
-fn inputs(files: &Files) -> AcrInputs<'_> {
+pub(super) fn inputs(files: &Files) -> AcrInputs<'_> {
     let [descriptor, image, signature] = &files.sec2;
     AcrInputs {
         fecs: graphics(&files.fecs),

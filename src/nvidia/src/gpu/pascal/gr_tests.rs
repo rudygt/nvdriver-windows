@@ -167,7 +167,7 @@ fn netlist() -> Vec<u8> {
     out
 }
 
-fn with_tables<T>(f: impl FnOnce(&GrTables<'_>) -> T) -> T {
+pub(super) fn with_tables<T>(f: impl FnOnce(&GrTables<'_>) -> T) -> T {
     let bytes = netlist();
     let limits = Limits {
         max_bytes: 0x1_0000,
