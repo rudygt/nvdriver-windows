@@ -48,7 +48,7 @@ def fake_loader(missing_by_package: Dict[str, List[str]]):
     """load_source stand-in: the package name decides which roles are missing."""
     calls: List[Path] = []
 
-    def load(path: Path) -> stage.Source:
+    def load(path: Path, roles: object = None) -> stage.Source:
         calls.append(path)
         return stage.Source(path, path.read_bytes(), [], list(missing_by_package[path.parent.name]))
 
@@ -177,7 +177,7 @@ class DriverStoreDiscovery(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"SystemRoot": str(root)}, clear=True), mock.patch.object(
                 stage, "PeImage", pe_image
-            ), mock.patch.object(stage, "select", lambda pe: ([], [])), redirect_stderr(io.StringIO()):
+            ), mock.patch.object(stage, "select", lambda pe, roles: ([], [])), redirect_stderr(io.StringIO()):
                 source = stage.locate_sys(None, None)
             self.assertEqual(source.path, paths[PACKAGE_A])
 
@@ -205,7 +205,7 @@ class DriverStoreDiscovery(unittest.TestCase):
             with mock.patch.dict(os.environ, {"SystemRoot": str(root)}, clear=True), mock.patch.object(
                 Path, "read_bytes", read_bytes
             ), mock.patch.object(stage, "PeImage", pe_image), mock.patch.object(
-                stage, "select", lambda pe: ([], [])
+                stage, "select", lambda pe, roles: ([], [])
             ), redirect_stderr(err):
                 source = stage.locate_sys(None, None)
             self.assertEqual(source.path, paths[PACKAGE_A])
@@ -400,6 +400,93 @@ class SyntheticSelection(unittest.TestCase):
         )
         self.assertEqual(missing, [])
         self.assertEqual(selected[0].stored, PAYLOADS["x"])
+
+
+def role_table_digest(roles) -> str:
+    return hashlib.sha256("\n".join("|".join(map(str, role)) for role in roles).encode()).hexdigest()
+
+
+# Test-only stand-ins for chip_roles("gp104"): the netlist-like role has no recorded stored digest.
+GP104_TEST_ROLES = (TEST_ROLES[0], TEST_ROLES[1], TEST_ROLES[2]._replace(stored_sha256=None))
+
+
+class ChipSelection(unittest.TestCase):
+    def stage_synthetic(self, extra: List[str], blobs=PAYLOADS):
+        """Runs main() on the synthetic image; returns (exit code, stderr, output bytes or None)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_path = Path(tmp) / "nvlddmkm.sys"
+            sys_path.write_bytes(synthetic_pe(blobs, [[(0x11, "x"), (0x22, "y")]], ["z"]))
+            out = Path(tmp) / "fw.bin"
+            err = io.StringIO()
+            chips = {"gp102": TEST_ROLES, "gp104": GP104_TEST_ROLES}
+            with mock.patch.object(stage, "chip_roles", chips.__getitem__), redirect_stdout(
+                io.StringIO()
+            ), redirect_stderr(err):
+                code = stage.main(["--sys", str(sys_path), "--out", str(out), *extra])
+            return code, err.getvalue(), out.read_bytes() if out.exists() else None
+
+    def test_the_gp102_table_is_unchanged(self) -> None:
+        # Digest of the table before --chip existed: same roles, same order, same container.
+        self.assertIs(stage.chip_roles("gp102"), stage.ROLES)
+        self.assertEqual(
+            role_table_digest(stage.ROLES), "b6f0da9e230bc8762bcdc89bb2c4835053ba171e5f7687bf664e2fb44c05cf9d"
+        )
+
+    def test_gp102_is_the_default(self) -> None:
+        code, err, implicit = self.stage_synthetic([])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.stage_synthetic(["--chip", "gp102"]), (0, "", implicit))
+
+    def test_gp104_shares_the_gp102_records_and_replaces_three(self) -> None:
+        roles = stage.chip_roles("gp104")
+        self.assertEqual(len(roles), 20)
+        own = [role for role in roles if role not in stage.ROLES]
+        self.assertEqual(
+            [(role.name, role.descriptor) for role in own],
+            [("gr_netlist", 0x11484F8), ("fecs_sig", 0x1148CC0), ("gpccs_sig", 0x1149E60)],
+        )
+        names = [role.name for role in roles]
+        self.assertEqual(len(set(names)), len(names))
+        # A tagged bundle is matched by its full tag set, so it is shared whole or not at all.
+        for bundle in {role.bundle for role in roles if role.bundle}:
+            self.assertEqual(
+                {role for role in roles if role.bundle == bundle},
+                {role for role in stage.ROLES if role.bundle == bundle},
+            )
+        # Neither the unsupported roles nor the GP102 records for them are staged.
+        for name, _ in stage.UNSUPPORTED["gp104"]:
+            prefix = name.rstrip("*")
+            self.assertFalse([n for n in names if n.startswith(prefix) and n not in stage.GP104_SHARED])
+        self.assertFalse({0x1140DD8, 0x1146F18} & {role.bundle for role in roles})
+
+    def test_gp104_only_the_netlist_lacks_a_stored_digest(self) -> None:
+        unknown = [role.name for role in stage.chip_roles("gp104") if role.stored_sha256 is None]
+        self.assertEqual(unknown, ["gr_netlist"])
+        self.assertFalse([role.name for role in stage.ROLES if role.stored_sha256 is None])
+
+    def test_gp104_fails_and_writes_nothing_while_roles_are_unsupported(self) -> None:
+        code, err, blob = self.stage_synthetic(["--chip", "gp104"])
+        self.assertEqual((code, blob), (1, None))
+        self.assertIn("acr_unload_*", err)
+        self.assertIn("scrubber_*", err)
+
+    def test_gp104_allow_incomplete_writes_the_container(self) -> None:
+        code, err, blob = self.stage_synthetic(["--chip", "gp104", "--allow-incomplete"])
+        self.assertEqual(code, 0)
+        self.assertIn("acr_unload_*", err)
+        self.assertEqual(struct.unpack_from("<I", blob, 12)[0], 3)
+
+    def test_allow_incomplete_does_not_accept_a_missing_record(self) -> None:
+        blobs = dict(PAYLOADS, z=PAYLOADS["z"][:-1] + b"\xff")
+        code, err, blob = self.stage_synthetic(["--chip", "gp104", "--allow-incomplete"], blobs)
+        self.assertEqual((code, blob), (1, None))
+        self.assertIn("standalone_z", err)
+
+    def test_without_a_stored_digest_the_stored_size_still_counts(self) -> None:
+        pe = stage.PeImage(synthetic_pe(PAYLOADS, [[(0x11, "x"), (0x22, "y")]], ["z"]))
+        self.assertEqual(stage.select(pe, GP104_TEST_ROLES)[1], [])
+        other_size = GP104_TEST_ROLES[2]._replace(stored_size=31)
+        self.assertEqual(stage.select(pe, (*GP104_TEST_ROLES[:2], other_size))[1], ["standalone_z"])
 
 
 @unittest.skipUnless(os.environ.get("NV_WIN_PASCAL_SYS"), "NV_WIN_PASCAL_SYS not set")

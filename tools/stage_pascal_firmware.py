@@ -16,6 +16,11 @@ Windows installation; the kernel loader reads the same
 holds several `nv_dispi.inf_amd64_*` packages, automatic discovery uses the
 newest-sorted one that carries every required role.
 
+`--chip` selects the card: `gp102` (GTX 1080 Ti, the default) or `gp104`
+(GTX 1080 / 1070). The kernel loader reads one file, so the container of one chip
+replaces that of the other at the default path. See "GP104" below for what is not
+known yet.
+
 Nothing proprietary lives in this repository or in this script: the role table
 below holds only sizes, descriptor/bundle/tag identifiers and SHA-256 digests.
 The firmware bytes come from the user's own driver at staging time.
@@ -50,6 +55,26 @@ archive group that holds exactly the same tags with the same payloads, so the
 4-byte ACR patch words and the two identical 24-byte boot-loader headers are
 resolved by their bundle, not by content alone. If any role is missing the
 script fails and lists the missing roles; nothing is written.
+
+GP104
+-----
+GP104 has its own GR netlist and FECS/GPCCS signatures. Their descriptors, sizes
+and decoded digests come from nvdriver (Linux 580.178.04):
+`tools/extract_gp10x_gr_firmware.py` for all three, whose files ran CUDA on a
+GTX 1070, and `reports/gpu-packed-firmware-candidates.json` for the stored size
+of the netlist. The digest of the *stored* netlist bytes was never recorded, so
+that record is accepted by its decoded digest and its stored size. The other
+records of the GP104 path without PMU clock control are the GP102 ones: the
+FECS/GPCCS boot loaders, SEC2 LS, ACR load, acr/bl and acr/unload_bl.
+
+Which R580 records the driver selects on GP104 for acr/ucode_unload and
+nvdec/scrubber is not established (UNSUPPORTED below). The bring-up needs the
+first one to give the protected region back, so `--chip gp104` writes nothing and
+fails unless `--allow-incomplete` is given, and the driver's
+`Pack::validate_gp104` refuses the incomplete container.
+
+The GP104-only records have not been looked up in a Windows driver yet: whether
+582.78 carries them with these stored bytes is what a first run will show.
 
 R580 BINDATA format (582.78; Eric's stage_gsp_firmware.py assumes flags&1)
 -------------------------------------------------------------------------
@@ -115,7 +140,8 @@ class Role(NamedTuple):
     decoded_size: int
     stored_size: int
     decoded_sha256: str
-    stored_sha256: str
+    # None: never recorded. The decoded digest and the stored size decide then.
+    stored_sha256: Optional[str]
 
 
 # fmt: off
@@ -261,6 +287,54 @@ ROLES: Tuple[Role, ...] = (
 )
 # fmt: on
 
+# GP104 (chip HAL 0x1f). The two signatures are stored as-is: 192 bytes, and absent from the
+# scan of deflated descriptors. Flag bit 0 (deflate) is therefore known to be clear; the rest
+# of the word is the 0x2 that every other LSF signature record carries.
+# fmt: off
+GP104_ONLY: Tuple[Role, ...] = (
+    Role("gr_netlist", "gp104-runtime", 0x11484f8, 0, 0, 0xb, 90552, 34136,
+         "0cfca0632f33f37d92261e2e833cf311d12a5264458148780dba2c6c1c9d27da", None),
+    Role("fecs_sig", "gp104-runtime", 0x1148cc0, 0, 0, 0x2, 192, 192,
+         "bdb7d23cd0d85354377eb65d7343549e83df23c71beb0b0bdcfb77082bfe9a16",
+         "bdb7d23cd0d85354377eb65d7343549e83df23c71beb0b0bdcfb77082bfe9a16"),
+    Role("gpccs_sig", "gp104-runtime", 0x1149e60, 0, 0, 0x2, 192, 192,
+         "452d32671ff1b40e68e1600db23875b11335c55fda7808e4d77f8f70eda5d356",
+         "452d32671ff1b40e68e1600db23875b11335c55fda7808e4d77f8f70eda5d356"),
+)
+# fmt: on
+# GP102 records the GP104 path loads as well, in the order of `Gp104Role::ALL`.
+GP104_SHARED = (
+    "acr_load_image", "acr_load_layout", "acr_load_sig_prod", "acr_load_sig_debug",
+    "acr_load_patch_location", "acr_load_patch_index",
+    "sec2_ls_image", "sec2_ls_desc", "sec2_ls_sig",
+    "acr_unload_bl_header", "acr_unload_bl_code",
+    "fecs_bl", "fecs_bl_desc", "gpccs_bl", "gpccs_bl_desc",
+    "acr_bl_code", "acr_bl_header",
+)
+
+
+def chip_roles(chip: str) -> Tuple[Role, ...]:
+    """The records staged for one chip, in container order."""
+    if chip == "gp102":
+        return ROLES
+    by_name = {role.name: role for role in ROLES}
+    return tuple(by_name[name] for name in GP104_SHARED) + GP104_ONLY
+
+
+# Roles a chip's bring-up needs whose R580 records are not known: (role, reason).
+UNSUPPORTED: Dict[str, Tuple[Tuple[str, str], ...]] = {
+    "gp102": (),
+    "gp104": (
+        ("acr_unload_*",
+         "nvdriver's gp104-runtime pack names bundles 0x11413c0 and 0x11410e8, GP102 uses 0x1140dd8; "
+         "no tags, sizes or digests are recorded for the first two"),
+        ("scrubber_*",
+         "the bundle selected on GP104 is not recorded (GP102: 0x1146f18); needed only when the VBIOS "
+         "leaves the video protected region locked"),
+    ),
+}
+CHIP_LABEL = {"gp102": "GP10x/GP102", "gp104": "GP104"}
+
 
 class Storage(NamedTuple):
     offset: int  # file offset of the storage record
@@ -397,10 +471,11 @@ class Selected(NamedTuple):
     record: Storage
 
 
-def select(pe: PeImage) -> Tuple[List[Selected], List[str]]:
+def select(pe: PeImage, roles: Optional[Tuple[Role, ...]] = None) -> Tuple[List[Selected], List[str]]:
+    roles = ROLES if roles is None else roles
     pointers = scan_pointers(pe)
     records = find_storage(pe, pointers)
-    sizes = {role.decoded_size for role in ROLES}
+    sizes = {role.decoded_size for role in roles}
     by_sha: Dict[str, List[Storage]] = {}
     decoded_sha: Dict[int, str] = {}
     for record in records.values():
@@ -421,10 +496,12 @@ def select(pe: PeImage) -> Tuple[List[Selected], List[str]]:
             return False
         if (record.stored_size != record.decoded_size) != bool(role.flags & 1):
             return False
-        return hashlib.sha256(stored_of(record)).hexdigest() == role.stored_sha256
+        if record.stored_size != role.stored_size:
+            return False
+        return role.stored_sha256 in (None, hashlib.sha256(stored_of(record)).hexdigest())
 
     bundles: Dict[int, List[Role]] = {}
-    for role in ROLES:
+    for role in roles:
         if role.bundle:
             bundles.setdefault(role.bundle, []).append(role)
     chosen: Dict[str, Storage] = {}
@@ -436,13 +513,13 @@ def select(pe: PeImage) -> Tuple[List[Selected], List[str]]:
                 for tag, role in want.items():
                     chosen[role.name] = group[tag]
                 break
-    for role in ROLES:
+    for role in roles:
         if role.bundle == 0:
             match = next((r for r in by_sha.get(role.decoded_sha256, []) if acceptable(role, r)), None)
             if match is not None:
                 chosen[role.name] = match
-    missing = [role.name for role in ROLES if role.name not in chosen]
-    selected = [Selected(role, stored_of(chosen[role.name]), chosen[role.name]) for role in ROLES if role.name in chosen]
+    missing = [role.name for role in roles if role.name not in chosen]
+    selected = [Selected(role, stored_of(chosen[role.name]), chosen[role.name]) for role in roles if role.name in chosen]
     return selected, missing
 
 
@@ -492,7 +569,7 @@ class Source(NamedTuple):
     missing: List[str]
 
 
-def load_source(path: Path) -> Source:
+def load_source(path: Path, roles: Optional[Tuple[Role, ...]] = None) -> Source:
     """Read and select one driver. Read and PE-format failures become SystemExit, which
     discovery treats as "skip this package" and an explicit --sys/--driver-store reports."""
     try:
@@ -503,22 +580,24 @@ def load_source(path: Path) -> Source:
         pe = PeImage(data)
     except ValueError as error:
         raise SystemExit(f"{path}: {error}")
-    selected, missing = select(pe)
+    selected, missing = select(pe, roles)
     return Source(path, data, selected, missing)
 
 
-def locate_sys(sys_path: Optional[str], driver_store: Optional[str]) -> Source:
+def locate_sys(
+    sys_path: Optional[str], driver_store: Optional[str], roles: Optional[Tuple[Role, ...]] = None
+) -> Source:
     """Explicit --sys / --driver-store are used as given; otherwise search the DriverStore."""
     if sys_path:
         path = Path(sys_path)
         if not path.is_file():
             raise SystemExit(f"nvlddmkm.sys not found: {path}")
-        return load_source(path)
+        return load_source(path, roles)
     if driver_store:
         path = Path(driver_store) / "nvlddmkm.sys"
         if not path.is_file():
             raise SystemExit(f"nvlddmkm.sys not found: {path}")
-        return load_source(path)
+        return load_source(path, roles)
     pattern = driver_store_glob()
     dirs = sorted(d for d in glob.glob(pattern) if os.path.isdir(d))
     candidates = [Path(d) / "nvlddmkm.sys" for d in dirs if (Path(d) / "nvlddmkm.sys").is_file()]
@@ -527,10 +606,10 @@ def locate_sys(sys_path: Optional[str], driver_store: Optional[str]) -> Source:
             f"No nvlddmkm.sys found in the Windows DriverStore ({pattern}).\n"
             "Install the stock NVIDIA R580 driver or pass --sys PATH."
         )
-    return discover(candidates)
+    return discover(candidates, roles)
 
 
-def discover(candidates: List[Path]) -> Source:
+def discover(candidates: List[Path], roles: Optional[Tuple[Role, ...]] = None) -> Source:
     """Newest-sorted DriverStore candidate that carries every role.
 
     If none does, the newest-sorted readable candidate is returned so the caller
@@ -541,7 +620,7 @@ def discover(candidates: List[Path]) -> Source:
     fallback: Optional[Source] = None
     for path in reversed(candidates):
         try:
-            source = load_source(path)
+            source = load_source(path, roles)
         except SystemExit as error:
             print(f"  {path}: skipped ({error})", file=sys.stderr)
             continue
@@ -580,30 +659,46 @@ def main(argv: Optional[List[str]] = None) -> int:
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--sys", help="path to an R580 nvlddmkm.sys (default: search the DriverStore)")
     src.add_argument("--driver-store", help="DriverStore nv_dispi.inf_amd64_* folder to read nvlddmkm.sys from")
+    ap.add_argument("--chip", choices=tuple(UNSUPPORTED), default="gp102", help="GPU to stage for (default: gp102)")
+    ap.add_argument("--allow-incomplete", action="store_true",
+                    help="write the container although roles of this chip are unsupported (development only)")
     ap.add_argument("--out", help=f"container path (default: %%SystemRoot%%\\System32\\drivers\\{OUT_NAME})")
     ap.add_argument("--dry-run", action="store_true", help="select and report, but write nothing")
     args = ap.parse_args(argv)
 
+    roles = chip_roles(args.chip)
+    label = CHIP_LABEL[args.chip]
     # --dry-run writes nothing, so it needs no output path (and no SystemRoot off Windows).
     out: Optional[Path] = Path(args.out) if args.out else (None if args.dry_run else default_out())
-    sys_path, data, selected, missing = locate_sys(args.sys, args.driver_store)
+    sys_path, data, selected, missing = locate_sys(args.sys, args.driver_store, roles)
     if out is not None and out.exists() and out.resolve() == sys_path.resolve():
         raise SystemExit("--out must not replace the source driver")
     digest = hashlib.sha256(data).digest()
     print(f"Source: {sys_path} ({len(data)} bytes, SHA-256 {digest.hex()})")
     known = KNOWN_SOURCES.get(digest.hex())
     print(f"Source build: {known}" if known else "Source build: not in the verified list; selecting by digest")
+    if known and args.chip != "gp102":
+        print("  (verified for the GP102 roles only)")
     if missing:
-        print(f"error: {len(missing)} of {len(ROLES)} GP10x/GP102 firmware roles are not in this driver:", file=sys.stderr)
+        print(f"error: {len(missing)} of {len(roles)} {label} firmware roles are not in this driver:", file=sys.stderr)
         for name in missing:
-            role = next(r for r in ROLES if r.name == name)
+            role = next(r for r in roles if r.name == name)
             print(f"  {name:<26} {role.pack:<14} {role.decoded_size:>7} B  sha256 {role.decoded_sha256[:16]}", file=sys.stderr)
-        print("This driver build does not carry the R580 images the GP10x/GP102 path was verified with.", file=sys.stderr)
+        print(f"This driver build does not carry the R580 images the {label} path was verified with.", file=sys.stderr)
         return 1
     for item in selected:
         role = item.role
         print(f"  {role.name:<26} desc {role.descriptor:#x} tag {role.tag:#04x} "
               f"{role.decoded_size:>7} B (stored {len(item.stored):>6}) @ file {item.record.offset:#x}")
+    unsupported = UNSUPPORTED[args.chip]
+    if unsupported:
+        severity = "warning" if args.allow_incomplete else "error"
+        print(f"{severity}: the {label} bring-up also needs roles this tool cannot stage:", file=sys.stderr)
+        for name, reason in unsupported:
+            print(f"  {name:<14} {reason}", file=sys.stderr)
+        if not args.allow_incomplete:
+            print("Nothing written. --allow-incomplete writes the records found, for development.", file=sys.stderr)
+            return 1
     blob = pack_container(digest, selected)
     print(f"Container: {len(selected)} records, {len(blob)} bytes, SHA-256 {hashlib.sha256(blob).hexdigest()}")
     if args.dry_run or out is None:
