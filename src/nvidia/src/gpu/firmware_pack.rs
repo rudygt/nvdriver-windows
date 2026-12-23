@@ -9,7 +9,7 @@
 //! The staged file holds the 22 [`Gp10xRole`] records followed by the 21 [`Gp102Role`]
 //! records (the Linux `gp102-gr.fw` and `gp102-r580-l2.fw` packs); descriptors are unique
 //! across all five Linux packs, so one container answers every Linux lookup.
-//! With `--chip gp104` the file holds the 20 [`Gp104Role`] records instead.
+//! With `--chip gp104` the file holds the 56 [`Gp104Role`] records instead.
 //!
 //! Layout, little endian:
 //!
@@ -225,18 +225,12 @@ impl<'a> Pack<'a> {
 
     /// Check a container staged with `--chip gp104`. This covers the bring-up without PMU
     /// clock control, so [`Pack::validate_gp10x`] is not needed as well (and fails).
-    ///
-    /// While [`GP104_UNSUPPORTED`] is not empty this never returns `Ok`: a container with
-    /// every known record reports [`Gp104Error::Unsupported`].
-    pub fn validate_gp104(&self) -> Result<(), Gp104Error> {
-        if let Some(role) = Gp104Role::ALL
+    pub fn validate_gp104(&self) -> Result<(), Gp104Role> {
+        match Gp104Role::ALL
             .iter()
             .find(|role| self.gp104(**role).is_none())
         {
-            return Err(Gp104Error::Missing(*role));
-        }
-        match GP104_UNSUPPORTED.first() {
-            Some(role) => Err(Gp104Error::Unsupported(*role)),
+            Some(role) => Err(*role),
             None => Ok(()),
         }
     }
@@ -653,52 +647,107 @@ impl Gp102Role {
 /// Linux `prepare_image` (`src/nvidia/kernel/gp107_firmware.rs` at aaeb3499) requests as
 /// `nvidia/gp104/{gr,sec2,acr}/*`, as R580 records.
 ///
-/// Only the GR netlist and the two signatures are GP104's own. Their identity comes from
-/// nvdriver `tools/extract_gp10x_gr_firmware.py` and, for the netlist's stored size,
-/// `reports/gpu-packed-firmware-candidates.json`.
+/// The GR netlist, the two signatures and most ACR images are not in the GP102 set. All
+/// identities were read from the Linux 580.178.04 object; Windows 582.78 carries the same
+/// stored bytes. [`Gp104Acr`] explains the three ACR pairs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gp104Role {
     /// GR netlist 0x11484f8, laid out like [`Gp102Role::GrNetlist`].
     GrNetlist,
     FecsSig,
     GpccsSig,
+    /// Bundles 0x11413c0 and 0x11410e8: unload of [`Gp104Acr::Default`].
+    AcrUnloadDefault(AcrPart),
+    /// Bundle 0x11418c8: load of [`Gp104Acr::Scratch`].
+    AcrLoadScratch(AcrPart),
+    /// Bundle 0x1140e40: unload of [`Gp104Acr::Scratch`].
+    AcrUnloadScratch(AcrPart),
+    /// Bundle 0x1141860: load of [`Gp104Acr::Display`].
+    AcrLoadDisplay(AcrPart),
     /// The same record as on every GP10x.
     Gp10x(Gp10xRole),
     /// The same record as on GP102.
     Gp102(Gp102Role),
 }
 
-/// Roles the GP104 bring-up needs whose R580 records are not known, named by their GP102
-/// counterparts. nvdriver's `gp104-runtime` pack takes the unload image from bundles
-/// 0x11413c0 and 0x11410e8 instead of GP102's 0x1140dd8, without recorded contents. The
-/// scrubber bundle selected on GP104 is not recorded.
-pub const GP104_UNSUPPORTED: [Gp102Role; 12] = [
-    Gp102Role::AcrUnloadImage,
-    Gp102Role::AcrUnloadLayout,
-    Gp102Role::AcrUnloadSigProd,
-    Gp102Role::AcrUnloadSigDebug,
-    Gp102Role::AcrUnloadPatchLocation,
-    Gp102Role::AcrUnloadPatchIndex,
-    Gp102Role::ScrubberImage,
-    Gp102Role::ScrubberLayout,
-    Gp102Role::ScrubberPatchLocation,
-    Gp102Role::ScrubberPatchIndex,
-    Gp102Role::ScrubberSigDebug,
-    Gp102Role::ScrubberSigProd,
-];
-
-/// Why a container cannot start a GP104.
+/// One record of a high-secure ACR image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Gp104Error {
-    /// The container lacks this record or holds it with another identity or size.
-    Missing(Gp104Role),
-    /// The GP104 counterpart of this GP102 role is not known; see [`GP104_UNSUPPORTED`].
-    Unsupported(Gp102Role),
+pub enum AcrPart {
+    Image,
+    Layout,
+    SigProd,
+    SigDebug,
+    PatchLocation,
+    PatchIndex,
+}
+
+/// The ACR load and unload images R580 uses together on GP104. It picks the pair at run time
+/// (Linux 580.178.04 `_nv016905rm`, bound for chip HAL 0x1f by `_nv005947rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gp104Acr {
+    /// Neither condition below holds.
+    Default,
+    /// [`Self::SCRATCH_REGISTER`] has a bit of [`Self::SCRATCH_MASK`] set (`_nv016734rm`).
+    /// GP102 has no such check.
+    Scratch,
+    /// The display Falcon at 0x627000 is not halted, or its CPUCTL has bit 6 set, and a fuse
+    /// query allows it (`_nv016737rm`).
+    Display,
+}
+
+impl Gp104Acr {
+    pub const SCRATCH_REGISTER: u32 = 0x10_e5f8;
+    pub const SCRATCH_MASK: u32 = 0x00f0_0000;
+
+    /// The pair for a value of [`Self::SCRATCH_REGISTER`] and the result of the display check.
+    /// `None` if the register did not answer: an error word would otherwise look like a match.
+    pub const fn select(scratch: u32, display: bool) -> Option<Self> {
+        if scratch == u32::MAX || scratch >> 20 == 0xbad {
+            return None;
+        }
+        Some(if scratch & Self::SCRATCH_MASK != 0 {
+            Self::Scratch
+        } else if display {
+            Self::Display
+        } else {
+            Self::Default
+        })
+    }
+
+    pub const fn load(self, part: AcrPart) -> Gp104Role {
+        match self {
+            Self::Default => Gp104Role::Gp10x(match part {
+                AcrPart::Image => Gp10xRole::AcrLoadImage,
+                AcrPart::Layout => Gp10xRole::AcrLoadLayout,
+                AcrPart::SigProd => Gp10xRole::AcrLoadSigProd,
+                AcrPart::SigDebug => Gp10xRole::AcrLoadSigDebug,
+                AcrPart::PatchLocation => Gp10xRole::AcrLoadPatchLocation,
+                AcrPart::PatchIndex => Gp10xRole::AcrLoadPatchIndex,
+            }),
+            Self::Scratch => Gp104Role::AcrLoadScratch(part),
+            Self::Display => Gp104Role::AcrLoadDisplay(part),
+        }
+    }
+
+    pub const fn unload(self, part: AcrPart) -> Gp104Role {
+        match self {
+            Self::Default => Gp104Role::AcrUnloadDefault(part),
+            Self::Scratch => Gp104Role::AcrUnloadScratch(part),
+            Self::Display => Gp104Role::Gp102(match part {
+                AcrPart::Image => Gp102Role::AcrUnloadImage,
+                AcrPart::Layout => Gp102Role::AcrUnloadLayout,
+                AcrPart::SigProd => Gp102Role::AcrUnloadSigProd,
+                AcrPart::SigDebug => Gp102Role::AcrUnloadSigDebug,
+                AcrPart::PatchLocation => Gp102Role::AcrUnloadPatchLocation,
+                AcrPart::PatchIndex => Gp102Role::AcrUnloadPatchIndex,
+            }),
+        }
+    }
 }
 
 impl Gp104Role {
     /// All known roles, in the order `tools/stage_pascal_firmware.py --chip gp104` writes them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 56] = [
         Self::Gp10x(Gp10xRole::AcrLoadImage),
         Self::Gp10x(Gp10xRole::AcrLoadLayout),
         Self::Gp10x(Gp10xRole::AcrLoadSigProd),
@@ -716,9 +765,45 @@ impl Gp104Role {
         Self::Gp102(Gp102Role::GpccsBlDesc),
         Self::Gp102(Gp102Role::AcrBlCode),
         Self::Gp102(Gp102Role::AcrBlHeader),
+        Self::Gp102(Gp102Role::AcrUnloadImage),
+        Self::Gp102(Gp102Role::AcrUnloadLayout),
+        Self::Gp102(Gp102Role::AcrUnloadSigProd),
+        Self::Gp102(Gp102Role::AcrUnloadSigDebug),
+        Self::Gp102(Gp102Role::AcrUnloadPatchLocation),
+        Self::Gp102(Gp102Role::AcrUnloadPatchIndex),
+        Self::Gp102(Gp102Role::ScrubberImage),
+        Self::Gp102(Gp102Role::ScrubberLayout),
+        Self::Gp102(Gp102Role::ScrubberPatchLocation),
+        Self::Gp102(Gp102Role::ScrubberPatchIndex),
+        Self::Gp102(Gp102Role::ScrubberSigDebug),
+        Self::Gp102(Gp102Role::ScrubberSigProd),
         Self::GrNetlist,
         Self::FecsSig,
         Self::GpccsSig,
+        Self::AcrUnloadDefault(AcrPart::Image),
+        Self::AcrUnloadDefault(AcrPart::Layout),
+        Self::AcrUnloadDefault(AcrPart::SigProd),
+        Self::AcrUnloadDefault(AcrPart::SigDebug),
+        Self::AcrUnloadDefault(AcrPart::PatchLocation),
+        Self::AcrUnloadDefault(AcrPart::PatchIndex),
+        Self::AcrLoadScratch(AcrPart::Image),
+        Self::AcrLoadScratch(AcrPart::Layout),
+        Self::AcrLoadScratch(AcrPart::SigProd),
+        Self::AcrLoadScratch(AcrPart::SigDebug),
+        Self::AcrLoadScratch(AcrPart::PatchLocation),
+        Self::AcrLoadScratch(AcrPart::PatchIndex),
+        Self::AcrUnloadScratch(AcrPart::Image),
+        Self::AcrUnloadScratch(AcrPart::Layout),
+        Self::AcrUnloadScratch(AcrPart::SigProd),
+        Self::AcrUnloadScratch(AcrPart::SigDebug),
+        Self::AcrUnloadScratch(AcrPart::PatchLocation),
+        Self::AcrUnloadScratch(AcrPart::PatchIndex),
+        Self::AcrLoadDisplay(AcrPart::Image),
+        Self::AcrLoadDisplay(AcrPart::Layout),
+        Self::AcrLoadDisplay(AcrPart::SigProd),
+        Self::AcrLoadDisplay(AcrPart::SigDebug),
+        Self::AcrLoadDisplay(AcrPart::PatchLocation),
+        Self::AcrLoadDisplay(AcrPart::PatchIndex),
     ];
 
     pub const fn spec(self) -> RoleSpec {
@@ -726,6 +811,222 @@ impl Gp104Role {
             Self::GrNetlist => spec("gr_netlist", 0x11484f8, 0, 0, 0xb, 90552, 34136),
             Self::FecsSig => spec("fecs_sig", 0x1148cc0, 0, 0, 0x2, 192, 192),
             Self::GpccsSig => spec("gpccs_sig", 0x1149e60, 0, 0, 0x2, 192, 192),
+            Self::AcrUnloadDefault(AcrPart::Image) => spec(
+                "acr_unload_default_image",
+                0x11526c8,
+                0x11413c0,
+                0x23,
+                0xb,
+                5376,
+                2524,
+            ),
+            Self::AcrUnloadDefault(AcrPart::Layout) => spec(
+                "acr_unload_default_layout",
+                0x11526e0,
+                0x11413c0,
+                0x18,
+                0xb,
+                36,
+                27,
+            ),
+            Self::AcrUnloadDefault(AcrPart::SigProd) => spec(
+                "acr_unload_default_sig_prod",
+                0x1152a58,
+                0x11410e8,
+                0x3d,
+                0xa,
+                16,
+                16,
+            ),
+            Self::AcrUnloadDefault(AcrPart::SigDebug) => spec(
+                "acr_unload_default_sig_debug",
+                0x1152a70,
+                0x11410e8,
+                0x39,
+                0xa,
+                16,
+                16,
+            ),
+            Self::AcrUnloadDefault(AcrPart::PatchLocation) => spec(
+                "acr_unload_default_patch_location",
+                0x1152a88,
+                0x11410e8,
+                0x3b,
+                0xa,
+                4,
+                4,
+            ),
+            Self::AcrUnloadDefault(AcrPart::PatchIndex) => spec(
+                "acr_unload_default_patch_index",
+                0x1152aa0,
+                0x11410e8,
+                0x3a,
+                0xa,
+                4,
+                4,
+            ),
+            Self::AcrLoadScratch(AcrPart::Image) => spec(
+                "acr_load_scratch_image",
+                0x1151f78,
+                0x11418c8,
+                0x23,
+                0xb,
+                15616,
+                6678,
+            ),
+            Self::AcrLoadScratch(AcrPart::Layout) => spec(
+                "acr_load_scratch_layout",
+                0x1151f90,
+                0x11418c8,
+                0x18,
+                0xb,
+                36,
+                27,
+            ),
+            Self::AcrLoadScratch(AcrPart::SigProd) => spec(
+                "acr_load_scratch_sig_prod",
+                0x1151fa8,
+                0x11418c8,
+                0x3d,
+                0xa,
+                16,
+                16,
+            ),
+            Self::AcrLoadScratch(AcrPart::SigDebug) => spec(
+                "acr_load_scratch_sig_debug",
+                0x1151fc0,
+                0x11418c8,
+                0x39,
+                0xa,
+                16,
+                16,
+            ),
+            Self::AcrLoadScratch(AcrPart::PatchLocation) => spec(
+                "acr_load_scratch_patch_location",
+                0x1151fd8,
+                0x11418c8,
+                0x3b,
+                0xa,
+                4,
+                4,
+            ),
+            Self::AcrLoadScratch(AcrPart::PatchIndex) => spec(
+                "acr_load_scratch_patch_index",
+                0x1151ff0,
+                0x11418c8,
+                0x3a,
+                0xa,
+                4,
+                4,
+            ),
+            Self::AcrUnloadScratch(AcrPart::Image) => spec(
+                "acr_unload_scratch_image",
+                0x1152db8,
+                0x1140e40,
+                0x23,
+                0xb,
+                2816,
+                1750,
+            ),
+            Self::AcrUnloadScratch(AcrPart::Layout) => spec(
+                "acr_unload_scratch_layout",
+                0x1152dd0,
+                0x1140e40,
+                0x18,
+                0xb,
+                36,
+                25,
+            ),
+            Self::AcrUnloadScratch(AcrPart::SigProd) => spec(
+                "acr_unload_scratch_sig_prod",
+                0x1152de8,
+                0x1140e40,
+                0x3d,
+                0xa,
+                16,
+                16,
+            ),
+            Self::AcrUnloadScratch(AcrPart::SigDebug) => spec(
+                "acr_unload_scratch_sig_debug",
+                0x1152e00,
+                0x1140e40,
+                0x39,
+                0xa,
+                16,
+                16,
+            ),
+            Self::AcrUnloadScratch(AcrPart::PatchLocation) => spec(
+                "acr_unload_scratch_patch_location",
+                0x1152e18,
+                0x1140e40,
+                0x3b,
+                0xa,
+                4,
+                4,
+            ),
+            Self::AcrUnloadScratch(AcrPart::PatchIndex) => spec(
+                "acr_unload_scratch_patch_index",
+                0x1152e30,
+                0x1140e40,
+                0x3a,
+                0xa,
+                4,
+                4,
+            ),
+            Self::AcrLoadDisplay(AcrPart::Image) => spec(
+                "acr_load_display_image",
+                0x1152008,
+                0x1141860,
+                0x23,
+                0xb,
+                16640,
+                7294,
+            ),
+            Self::AcrLoadDisplay(AcrPart::Layout) => spec(
+                "acr_load_display_layout",
+                0x1152020,
+                0x1141860,
+                0x18,
+                0xb,
+                36,
+                27,
+            ),
+            Self::AcrLoadDisplay(AcrPart::SigProd) => spec(
+                "acr_load_display_sig_prod",
+                0x1152038,
+                0x1141860,
+                0x3d,
+                0xa,
+                16,
+                16,
+            ),
+            Self::AcrLoadDisplay(AcrPart::SigDebug) => spec(
+                "acr_load_display_sig_debug",
+                0x1152050,
+                0x1141860,
+                0x39,
+                0xa,
+                16,
+                16,
+            ),
+            Self::AcrLoadDisplay(AcrPart::PatchLocation) => spec(
+                "acr_load_display_patch_location",
+                0x1152068,
+                0x1141860,
+                0x3b,
+                0xa,
+                4,
+                4,
+            ),
+            Self::AcrLoadDisplay(AcrPart::PatchIndex) => spec(
+                "acr_load_display_patch_index",
+                0x1152080,
+                0x1141860,
+                0x3a,
+                0xa,
+                4,
+                4,
+            ),
             Self::Gp10x(role) => role.spec(),
             Self::Gp102(role) => role.spec(),
         }
@@ -1121,14 +1422,13 @@ mod tests {
                 assert_ne!(o.name, s.name);
             }
         }
-        // Three records are GP104's own; the GP102 ones they replace are not shared.
+        // 27 records are not in the GP102 set; the GP102 ones that three of them replace are
+        // not shared.
         let gp102 = pascal_specs();
-        let own: Vec<u32> = specs
+        let own = specs
             .iter()
-            .map(|s| s.descriptor)
-            .filter(|d| gp102.iter().all(|g| g.descriptor != *d))
-            .collect();
-        assert_eq!(own, [0x11484f8, 0x1148cc0, 0x1149e60]);
+            .filter(|s| gp102.iter().all(|g| g.descriptor != s.descriptor));
+        assert_eq!(own.count(), 27);
         for role in [
             Gp102Role::GrNetlist,
             Gp102Role::FecsSig,
@@ -1136,8 +1436,50 @@ mod tests {
         ] {
             assert!(!Gp104Role::ALL.contains(&Gp104Role::Gp102(role)));
         }
-        for role in GP104_UNSUPPORTED {
-            assert!(!Gp104Role::ALL.contains(&Gp104Role::Gp102(role)));
+    }
+
+    #[test]
+    fn gp104_acr_pairs_cover_the_staged_images() {
+        use AcrPart::*;
+        let parts = [Image, Layout, SigProd, SigDebug, PatchLocation, PatchIndex];
+        let bundles = |role: fn(Gp104Acr, AcrPart) -> Gp104Role, acr| {
+            parts.map(|part| {
+                let role = role(acr, part);
+                assert!(Gp104Role::ALL.contains(&role));
+                role.spec().bundle
+            })
+        };
+        for (acr, load, unload) in [
+            (Gp104Acr::Default, 0x1143150, [0x11413c0, 0x11410e8]),
+            (Gp104Acr::Scratch, 0x11418c8, [0x1140e40; 2]),
+            (Gp104Acr::Display, 0x1141860, [0x1140dd8; 2]),
+        ] {
+            assert_eq!(bundles(Gp104Acr::load, acr), [load; 6]);
+            let [image, sigs] = unload;
+            assert_eq!(
+                bundles(Gp104Acr::unload, acr),
+                [image, image, sigs, sigs, sigs, sigs]
+            );
+            // The same part has the same tag in every image.
+            for part in parts {
+                assert_eq!(acr.load(part).spec().tag, acr.unload(part).spec().tag);
+            }
+        }
+    }
+
+    #[test]
+    fn gp104_acr_pair_follows_the_registers() {
+        for bit in 20..24 {
+            assert_eq!(Gp104Acr::select(1 << bit, false), Some(Gp104Acr::Scratch));
+            assert_eq!(Gp104Acr::select(1 << bit, true), Some(Gp104Acr::Scratch));
+        }
+        assert_eq!(
+            Gp104Acr::select(0xff0f_ffff, false),
+            Some(Gp104Acr::Default)
+        );
+        assert_eq!(Gp104Acr::select(0, true), Some(Gp104Acr::Display));
+        for bad in [u32::MAX, 0xbadf_1100, 0xbad0_ac00] {
+            assert_eq!(Gp104Acr::select(bad, true), None);
         }
     }
 
@@ -1152,15 +1494,21 @@ mod tests {
         let specs = gp104_specs();
         assert_eq!(
             names,
-            specs[..17].iter().map(|s| s.name).collect::<Vec<_>>()
+            specs[..29].iter().map(|s| s.name).collect::<Vec<_>>()
         );
-        for (s, line) in specs[17..].iter().zip(own.split("Role(").skip(1)) {
+        let hex = |value: u32| match value {
+            0 => std::string::String::from("0"),
+            _ => std::format!("{value:#x}"),
+        };
+        let own: Vec<&str> = own.split("Role(").skip(1).collect();
+        assert_eq!(own.len(), specs.len() - 29);
+        for (s, line) in specs[29..].iter().zip(own) {
             let expected = std::format!(
                 "\"{}\", \"gp104-runtime\", {:#x}, {}, {}, {:#x}, {}, {},",
                 s.name,
                 s.descriptor,
-                s.bundle,
-                s.tag,
+                hex(s.bundle),
+                hex(s.tag),
                 s.flags,
                 s.decoded_size,
                 s.stored_size
@@ -1170,49 +1518,40 @@ mod tests {
     }
 
     #[test]
-    fn gp104_container_resolves_but_is_refused_while_roles_are_unsupported() {
+    fn gp104_container_validates() {
         let bytes = synthetic(&gp104_specs());
         let pack = Pack::parse(&bytes).unwrap();
         for role in Gp104Role::ALL {
             assert_eq!(pack.gp104(role).unwrap().descriptor, role.spec().descriptor);
         }
-        assert_eq!(
-            pack.validate_gp104(),
-            Err(Gp104Error::Unsupported(Gp102Role::AcrUnloadImage))
-        );
+        assert_eq!(pack.validate_gp104(), Ok(()));
         // It is not a GP102 container.
         assert_eq!(pack.validate_gp102(), Err(Gp102Role::GrNetlist));
     }
 
     #[test]
     fn gp104_validation_reports_missing_or_altered_roles() {
-        // A GP102 container has the shared records and none of GP104's own.
+        // A GP102 container has the shared records and none of the others.
         let bytes = synthetic(&pascal_specs());
         let pack = Pack::parse(&bytes).unwrap();
-        assert_eq!(
-            pack.validate_gp104(),
-            Err(Gp104Error::Missing(Gp104Role::GrNetlist))
-        );
-        // The GP102 unload image is present, but not offered as GP104's.
-        let unload = Gp102Role::AcrUnloadImage;
-        assert!(pack.gp102(unload).is_some());
-        assert!(pack.gp104(Gp104Role::Gp102(unload)).is_none());
+        assert_eq!(pack.validate_gp104(), Err(Gp104Role::GrNetlist));
+        // GP102's netlist is present, but not offered as GP104's.
+        let netlist = Gp102Role::GrNetlist;
+        assert!(pack.gp102(netlist).is_some());
+        assert!(pack.gp104(Gp104Role::Gp102(netlist)).is_none());
 
         for (index, role) in Gp104Role::ALL.into_iter().enumerate() {
             let mut specs = gp104_specs();
             specs.remove(index);
             let bytes = synthetic(&specs);
             let pack = Pack::parse(&bytes).unwrap();
-            assert_eq!(pack.validate_gp104(), Err(Gp104Error::Missing(role)));
+            assert_eq!(pack.validate_gp104(), Err(role));
         }
         let mut specs = gp104_specs();
-        specs[17].stored_size -= 1;
+        specs[29].stored_size -= 1;
         let bytes = synthetic(&specs);
         let pack = Pack::parse(&bytes).unwrap();
-        assert_eq!(
-            pack.validate_gp104(),
-            Err(Gp104Error::Missing(Gp104Role::GrNetlist))
-        );
+        assert_eq!(pack.validate_gp104(), Err(Gp104Role::GrNetlist));
     }
 
     /// Parses a container staged by `tools/stage_pascal_firmware.py` from a real

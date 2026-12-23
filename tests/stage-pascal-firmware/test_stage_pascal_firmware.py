@@ -437,48 +437,40 @@ class ChipSelection(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(self.stage_synthetic(["--chip", "gp102"]), (0, "", implicit))
 
-    def test_gp104_shares_the_gp102_records_and_replaces_three(self) -> None:
+    def test_gp104_shares_the_gp102_records_and_adds_its_own(self) -> None:
         roles = stage.chip_roles("gp104")
-        self.assertEqual(len(roles), 20)
+        self.assertEqual(len(roles), 56)
         own = [role for role in roles if role not in stage.ROLES]
         self.assertEqual(
-            [(role.name, role.descriptor) for role in own],
+            [(role.name, role.descriptor) for role in own[:3]],
             [("gr_netlist", 0x11484F8), ("fecs_sig", 0x1148CC0), ("gpccs_sig", 0x1149E60)],
+        )
+        # The ACR images that the GP102 set does not carry.
+        self.assertEqual(
+            {role.bundle for role in own[3:]},
+            {0x11413C0, 0x11410E8, 0x11418C8, 0x1140E40, 0x1141860},
         )
         names = [role.name for role in roles]
         self.assertEqual(len(set(names)), len(names))
         # A tagged bundle is matched by its full tag set, so it is shared whole or not at all.
-        for bundle in {role.bundle for role in roles if role.bundle}:
+        for bundle in {role.bundle for role in roles if role.bundle and role not in own}:
             self.assertEqual(
                 {role for role in roles if role.bundle == bundle},
                 {role for role in stage.ROLES if role.bundle == bundle},
             )
-        # Neither the unsupported roles nor the GP102 records for them are staged.
-        for name, _ in stage.UNSUPPORTED["gp104"]:
-            prefix = name.rstrip("*")
-            self.assertFalse([n for n in names if n.startswith(prefix) and n not in stage.GP104_SHARED])
-        self.assertFalse({0x1140DD8, 0x1146F18} & {role.bundle for role in roles})
 
-    def test_gp104_only_the_netlist_lacks_a_stored_digest(self) -> None:
-        unknown = [role.name for role in stage.chip_roles("gp104") if role.stored_sha256 is None]
-        self.assertEqual(unknown, ["gr_netlist"])
-        self.assertFalse([role.name for role in stage.ROLES if role.stored_sha256 is None])
+    def test_every_role_has_a_stored_digest(self) -> None:
+        for chip in stage.CHIP_LABEL:
+            self.assertFalse([role.name for role in stage.chip_roles(chip) if role.stored_sha256 is None])
 
-    def test_gp104_fails_and_writes_nothing_while_roles_are_unsupported(self) -> None:
-        code, err, blob = self.stage_synthetic(["--chip", "gp104"])
-        self.assertEqual((code, blob), (1, None))
-        self.assertIn("acr_unload_*", err)
-        self.assertIn("scrubber_*", err)
-
-    def test_gp104_allow_incomplete_writes_the_container(self) -> None:
-        code, err, blob = self.stage_synthetic(["--chip", "gp104", "--allow-incomplete"])
+    def test_gp104_writes_the_container(self) -> None:
+        code, _, blob = self.stage_synthetic(["--chip", "gp104"])
         self.assertEqual(code, 0)
-        self.assertIn("acr_unload_*", err)
         self.assertEqual(struct.unpack_from("<I", blob, 12)[0], 3)
 
-    def test_allow_incomplete_does_not_accept_a_missing_record(self) -> None:
+    def test_gp104_missing_record_writes_nothing(self) -> None:
         blobs = dict(PAYLOADS, z=PAYLOADS["z"][:-1] + b"\xff")
-        code, err, blob = self.stage_synthetic(["--chip", "gp104", "--allow-incomplete"], blobs)
+        code, err, blob = self.stage_synthetic(["--chip", "gp104"], blobs)
         self.assertEqual((code, blob), (1, None))
         self.assertIn("standalone_z", err)
 

@@ -18,8 +18,8 @@ newest-sorted one that carries every required role.
 
 `--chip` selects the card: `gp102` (GTX 1080 Ti, the default) or `gp104`
 (GTX 1080 / 1070). The kernel loader reads one file, so the container of one chip
-replaces that of the other at the default path. See "GP104" below for what is not
-known yet.
+replaces that of the other at the default path. See "GP104" below for
+its ACR images.
 
 Nothing proprietary lives in this repository or in this script: the role table
 below holds only sizes, descriptor/bundle/tag identifiers and SHA-256 digests.
@@ -58,50 +58,24 @@ script fails and lists the missing roles; nothing is written.
 
 GP104
 -----
-GP104 has its own GR netlist and FECS/GPCCS signatures. Their descriptors, sizes
-and decoded digests come from nvdriver (Linux 580.178.04):
-`tools/extract_gp10x_gr_firmware.py` for all three, whose files ran CUDA on a
-GTX 1070, and `reports/gpu-packed-firmware-candidates.json` for the stored size
-of the netlist. The digest of the *stored* netlist bytes was never recorded, so
-that record is accepted by its decoded digest and its stored size. The other
-records of the GP104 path without PMU clock control are the GP102 ones: the
-FECS/GPCCS boot loaders, SEC2 LS, ACR load, acr/bl and acr/unload_bl.
+GP104 has its own GR netlist and FECS/GPCCS signatures and shares the boot
+loaders, SEC2 LS, acr/bl, acr/unload_bl and nvdec/scrubber with GP102. The
+driver has three pairs of ACR load and unload images for it and picks one at
+run time (Linux 580.178.04, _nv016905rm; bound by _nv005947rm for HAL 0x1f):
 
-Which R580 records the driver selects on GP104 for acr/ucode_unload and
-nvdec/scrubber is not established (UNSUPPORTED below). The bring-up needs the
-first one to give the protected region back, so `--chip gp104` writes nothing and
-fails unless `--allow-incomplete` is given, and the driver's
-`Pack::validate_gp104` refuses the incomplete container.
+  pair      load       unload                  condition
+  scratch   0x11418c8  0x1140e40               register 0x10e5f8 & 0xf00000
+                                               (_nv016734rm; GP104 only)
+  display   0x1141860  0x1140dd8 (acr_unload)  the display falcon 0x627000 is not
+                                               halted or CPUCTL bit 6 is set, behind a
+                                               fuse query (_nv016737rm)
+  default   0x1143150  0x11413c0 + 0x11410e8   neither
+            (acr_load)
 
-The GP104-only records have not been looked up in a Windows driver yet: whether
-582.78 carries them with these stored bytes is what a first run will show.
+The first match wins. All three pairs are staged, because the registers can only
+be read on the card. The GP102 set mixes the default load with the display
+unload image; no GP104 has run any of these R580 pairs under this driver.
 
-R580 BINDATA format (582.78; Eric's stage_gsp_firmware.py assumes flags&1)
--------------------------------------------------------------------------
-  storage record (8-byte aligned, 20 bytes used):
-    u32 decoded_size, u32 stored_size, u64 data VA, u32 flags
-    stored_size == decoded_size  -> payload stored as-is
-    otherwise                     -> payload is raw DEFLATE (wbits -15)
-    Observed flags are 0..6; on the decodable records 2 = stored and
-    3 = deflate, but the compression test here is the size comparison.
-  archive group: u32 entry_count, u32 0, then entry_count x
-    { u32 tag, u32 0, u64 VA of a storage record }
-
-NVRSFW01 container (shared with nvdriver's Linux packs; little endian)
---------------------------------------------------------------------
-  0   magic "NVRSFW01"
-  8   u32 version (1), u32 record count
-  16  SHA-256 of the source driver file (here: nvlddmkm.sys)
-  48  records, 64 bytes each:
-        u32 descriptor, u32 bundle, u32 tag, u32 decoded_size,
-        u32 stored_bytes, u32 flags, u32 offset, u32 reserved (0),
-        SHA-256 of the stored bytes
-  ..  stored payload bytes, each 8-byte aligned
-
-`descriptor`, `bundle`, `tag` and `flags` are the values of the Linux
-580.178.04 packs (descriptor addresses in nvdriver's analysis database), so
-consumers look records up exactly as nvdriver does. Stored bytes are copied
-unchanged; only the GPU's own signature checks establish authenticity.
 """
 
 from __future__ import annotations
@@ -287,19 +261,96 @@ ROLES: Tuple[Role, ...] = (
 )
 # fmt: on
 
-# GP104 (chip HAL 0x1f). The two signatures are stored as-is: 192 bytes, and absent from the
-# scan of deflated descriptors. Flag bit 0 (deflate) is therefore known to be clear; the rest
-# of the word is the 0x2 that every other LSF signature record carries.
+# GP104 (chip HAL 0x1f). All values were read from the Linux 580.178.04 nv-kernel.o_binary.
+# The acr_* records are the ACR pairs of the "GP104" section above that GP102 does not have
+# or does not stage.
 # fmt: off
 GP104_ONLY: Tuple[Role, ...] = (
     Role("gr_netlist", "gp104-runtime", 0x11484f8, 0, 0, 0xb, 90552, 34136,
-         "0cfca0632f33f37d92261e2e833cf311d12a5264458148780dba2c6c1c9d27da", None),
+         "0cfca0632f33f37d92261e2e833cf311d12a5264458148780dba2c6c1c9d27da",
+         "06eff98e5b6adff0b8fed3ef1c57e9bb3ce9f5df378ee606ca66bf3675458a9e"),
     Role("fecs_sig", "gp104-runtime", 0x1148cc0, 0, 0, 0x2, 192, 192,
          "bdb7d23cd0d85354377eb65d7343549e83df23c71beb0b0bdcfb77082bfe9a16",
          "bdb7d23cd0d85354377eb65d7343549e83df23c71beb0b0bdcfb77082bfe9a16"),
     Role("gpccs_sig", "gp104-runtime", 0x1149e60, 0, 0, 0x2, 192, 192,
          "452d32671ff1b40e68e1600db23875b11335c55fda7808e4d77f8f70eda5d356",
          "452d32671ff1b40e68e1600db23875b11335c55fda7808e4d77f8f70eda5d356"),
+    # 0x11413c0 and 0x11410e8
+    Role("acr_unload_default_image", "gp104-runtime", 0x11526c8, 0x11413c0, 0x23, 0xb, 5376, 2524,
+         "b8876180983669a0a8bb67c29112065ba89808e9c366c625592a70d166606e70",
+         "35ef92b3367ca40e6ba0f6f4517c7a8a1d5586a93c5034cb37d33e1e540898fc"),
+    Role("acr_unload_default_layout", "gp104-runtime", 0x11526e0, 0x11413c0, 0x18, 0xb, 36, 27,
+         "63d710d584b2ea22c3a947ec0a543632ffcb16e0fd79cc798d4ddf984f3d9722",
+         "d9a613e9bd1788e60dbb604bee69b64bab023b873dda5dc781a2dc0c1b3735fe"),
+    Role("acr_unload_default_sig_prod", "gp104-runtime", 0x1152a58, 0x11410e8, 0x3d, 0xa, 16, 16,
+         "efb0c43b297b1da4b6d2b425735cbb28ada9e2ace57010afaa092ddd48b7bbbf",
+         "efb0c43b297b1da4b6d2b425735cbb28ada9e2ace57010afaa092ddd48b7bbbf"),
+    Role("acr_unload_default_sig_debug", "gp104-runtime", 0x1152a70, 0x11410e8, 0x39, 0xa, 16, 16,
+         "e30d909f96a98dcb2a61bb323f1c53c874ff09411e4ea20817ec69d1976916a4",
+         "e30d909f96a98dcb2a61bb323f1c53c874ff09411e4ea20817ec69d1976916a4"),
+    Role("acr_unload_default_patch_location", "gp104-runtime", 0x1152a88, 0x11410e8, 0x3b, 0xa, 4, 4,
+         "60e6c07f6e1c8aa020f15830d9996a8edba1ea3bbeca39ea6e1206408fc2ed39",
+         "60e6c07f6e1c8aa020f15830d9996a8edba1ea3bbeca39ea6e1206408fc2ed39"),
+    Role("acr_unload_default_patch_index", "gp104-runtime", 0x1152aa0, 0x11410e8, 0x3a, 0xa, 4, 4,
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"),
+    # 0x11418c8
+    Role("acr_load_scratch_image", "gp104-runtime", 0x1151f78, 0x11418c8, 0x23, 0xb, 15616, 6678,
+         "109f9717b3d3c0412427d76354daef6c3c09d3088948bfa755c1f7001e8f049c",
+         "5c1c7fc96d11762b4bed30ea8aff17886104aec0834606e397aacf3e826bbc0e"),
+    Role("acr_load_scratch_layout", "gp104-runtime", 0x1151f90, 0x11418c8, 0x18, 0xb, 36, 27,
+         "65d2537037e984031160801477cf4f1bafee6700f618ce09b2d6264c678dcdfc",
+         "f55fd9de9a5901b092fb0cbeb9b39d34727e6b4bf32d0973147a8e3b77459eab"),
+    Role("acr_load_scratch_sig_prod", "gp104-runtime", 0x1151fa8, 0x11418c8, 0x3d, 0xa, 16, 16,
+         "524c77d3ce41e0129429e8df7fc92ddd1207ef0948a46f00a39496da80809c5e",
+         "524c77d3ce41e0129429e8df7fc92ddd1207ef0948a46f00a39496da80809c5e"),
+    Role("acr_load_scratch_sig_debug", "gp104-runtime", 0x1151fc0, 0x11418c8, 0x39, 0xa, 16, 16,
+         "6faf7bb3b27a980151941c7148d0d43f522a4a3008749a8ec961117e21f77fc5",
+         "6faf7bb3b27a980151941c7148d0d43f522a4a3008749a8ec961117e21f77fc5"),
+    Role("acr_load_scratch_patch_location", "gp104-runtime", 0x1151fd8, 0x11418c8, 0x3b, 0xa, 4, 4,
+         "312df5bf4cc172014752738134df938ac8ea9284b3d578eab0c0fde640ffbd19",
+         "312df5bf4cc172014752738134df938ac8ea9284b3d578eab0c0fde640ffbd19"),
+    Role("acr_load_scratch_patch_index", "gp104-runtime", 0x1151ff0, 0x11418c8, 0x3a, 0xa, 4, 4,
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"),
+    # 0x1140e40
+    Role("acr_unload_scratch_image", "gp104-runtime", 0x1152db8, 0x1140e40, 0x23, 0xb, 2816, 1750,
+         "46342c2f3fa6eadc16b2ddb633aa23904e968fd291f00757b75e81237e0ed612",
+         "e7fd0f7eda94cba1142dfae462db41219ada9bcf19fa971070061d2844a1f35c"),
+    Role("acr_unload_scratch_layout", "gp104-runtime", 0x1152dd0, 0x1140e40, 0x18, 0xb, 36, 25,
+         "6d7e899c576031f4b7c8449d3ad72e764f8f6ae6624d8e075e245e175e0b1cd8",
+         "0ad38039513d68e743c53bb52574637eb084f39bc1bc32a7a5fc11ab0f32c6cc"),
+    Role("acr_unload_scratch_sig_prod", "gp104-runtime", 0x1152de8, 0x1140e40, 0x3d, 0xa, 16, 16,
+         "b3ac3748161bcff28229cc78367f91e418d1fccaf06929e201e330ce8a754f72",
+         "b3ac3748161bcff28229cc78367f91e418d1fccaf06929e201e330ce8a754f72"),
+    Role("acr_unload_scratch_sig_debug", "gp104-runtime", 0x1152e00, 0x1140e40, 0x39, 0xa, 16, 16,
+         "03b67d9dfa9ad06d40bf5e5f642f346f6abe308ec6b9275959298bf1f1161ef2",
+         "03b67d9dfa9ad06d40bf5e5f642f346f6abe308ec6b9275959298bf1f1161ef2"),
+    Role("acr_unload_scratch_patch_location", "gp104-runtime", 0x1152e18, 0x1140e40, 0x3b, 0xa, 4, 4,
+         "f4655d86259e078f8fcd27d2c9da5af6cff89c68b655e861aa523730bf7b05e7",
+         "f4655d86259e078f8fcd27d2c9da5af6cff89c68b655e861aa523730bf7b05e7"),
+    Role("acr_unload_scratch_patch_index", "gp104-runtime", 0x1152e30, 0x1140e40, 0x3a, 0xa, 4, 4,
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"),
+    # 0x1141860
+    Role("acr_load_display_image", "gp104-runtime", 0x1152008, 0x1141860, 0x23, 0xb, 16640, 7294,
+         "b03fcb3095f6fe336dbd83f3140953e1df4f57f7f1cd25829bef8e7d25e50670",
+         "3ecf0e5d8f1175c630be40d61c81515e10b921f820b6d194c93e94d51c32efe1"),
+    Role("acr_load_display_layout", "gp104-runtime", 0x1152020, 0x1141860, 0x18, 0xb, 36, 27,
+         "36c28f92af5434521a95a0e4aa3bd3581862097b6d9d1d66d594b550c2eba7ce",
+         "0446b9f54396cbd68b576e98f13ee932f2cc08488b7d3b603784971ec1df21ac"),
+    Role("acr_load_display_sig_prod", "gp104-runtime", 0x1152038, 0x1141860, 0x3d, 0xa, 16, 16,
+         "95a09807a641407e96e3bbc2d8e245f3317400fd9b7ff6d41f63742e98386007",
+         "95a09807a641407e96e3bbc2d8e245f3317400fd9b7ff6d41f63742e98386007"),
+    Role("acr_load_display_sig_debug", "gp104-runtime", 0x1152050, 0x1141860, 0x39, 0xa, 16, 16,
+         "ab2c7bc462fad7cc90a43557b0e04934f71edf4ba688c63f7c4610df6edfd82d",
+         "ab2c7bc462fad7cc90a43557b0e04934f71edf4ba688c63f7c4610df6edfd82d"),
+    Role("acr_load_display_patch_location", "gp104-runtime", 0x1152068, 0x1141860, 0x3b, 0xa, 4, 4,
+         "0ce8c4b562c5ce2df3b2594a0cd35260bb8d883b3e453ec03c30f9f7ad5b2d1c",
+         "0ce8c4b562c5ce2df3b2594a0cd35260bb8d883b3e453ec03c30f9f7ad5b2d1c"),
+    Role("acr_load_display_patch_index", "gp104-runtime", 0x1152080, 0x1141860, 0x3a, 0xa, 4, 4,
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"),
 )
 # fmt: on
 # GP102 records the GP104 path loads as well, in the order of `Gp104Role::ALL`.
@@ -310,6 +361,10 @@ GP104_SHARED = (
     "acr_unload_bl_header", "acr_unload_bl_code",
     "fecs_bl", "fecs_bl_desc", "gpccs_bl", "gpccs_bl_desc",
     "acr_bl_code", "acr_bl_header",
+    "acr_unload_image", "acr_unload_layout", "acr_unload_sig_prod", "acr_unload_sig_debug",
+    "acr_unload_patch_location", "acr_unload_patch_index",
+    "scrubber_image", "scrubber_layout", "scrubber_patch_location", "scrubber_patch_index",
+    "scrubber_sig_debug", "scrubber_sig_prod",
 )
 
 
@@ -321,18 +376,6 @@ def chip_roles(chip: str) -> Tuple[Role, ...]:
     return tuple(by_name[name] for name in GP104_SHARED) + GP104_ONLY
 
 
-# Roles a chip's bring-up needs whose R580 records are not known: (role, reason).
-UNSUPPORTED: Dict[str, Tuple[Tuple[str, str], ...]] = {
-    "gp102": (),
-    "gp104": (
-        ("acr_unload_*",
-         "nvdriver's gp104-runtime pack names bundles 0x11413c0 and 0x11410e8, GP102 uses 0x1140dd8; "
-         "no tags, sizes or digests are recorded for the first two"),
-        ("scrubber_*",
-         "the bundle selected on GP104 is not recorded (GP102: 0x1146f18); needed only when the VBIOS "
-         "leaves the video protected region locked"),
-    ),
-}
 CHIP_LABEL = {"gp102": "GP10x/GP102", "gp104": "GP104"}
 
 
@@ -659,9 +702,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--sys", help="path to an R580 nvlddmkm.sys (default: search the DriverStore)")
     src.add_argument("--driver-store", help="DriverStore nv_dispi.inf_amd64_* folder to read nvlddmkm.sys from")
-    ap.add_argument("--chip", choices=tuple(UNSUPPORTED), default="gp102", help="GPU to stage for (default: gp102)")
-    ap.add_argument("--allow-incomplete", action="store_true",
-                    help="write the container although roles of this chip are unsupported (development only)")
+    ap.add_argument("--chip", choices=tuple(CHIP_LABEL), default="gp102", help="GPU to stage for (default: gp102)")
     ap.add_argument("--out", help=f"container path (default: %%SystemRoot%%\\System32\\drivers\\{OUT_NAME})")
     ap.add_argument("--dry-run", action="store_true", help="select and report, but write nothing")
     args = ap.parse_args(argv)
@@ -677,8 +718,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"Source: {sys_path} ({len(data)} bytes, SHA-256 {digest.hex()})")
     known = KNOWN_SOURCES.get(digest.hex())
     print(f"Source build: {known}" if known else "Source build: not in the verified list; selecting by digest")
-    if known and args.chip != "gp102":
-        print("  (verified for the GP102 roles only)")
     if missing:
         print(f"error: {len(missing)} of {len(roles)} {label} firmware roles are not in this driver:", file=sys.stderr)
         for name in missing:
@@ -690,15 +729,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         role = item.role
         print(f"  {role.name:<26} desc {role.descriptor:#x} tag {role.tag:#04x} "
               f"{role.decoded_size:>7} B (stored {len(item.stored):>6}) @ file {item.record.offset:#x}")
-    unsupported = UNSUPPORTED[args.chip]
-    if unsupported:
-        severity = "warning" if args.allow_incomplete else "error"
-        print(f"{severity}: the {label} bring-up also needs roles this tool cannot stage:", file=sys.stderr)
-        for name, reason in unsupported:
-            print(f"  {name:<14} {reason}", file=sys.stderr)
-        if not args.allow_incomplete:
-            print("Nothing written. --allow-incomplete writes the records found, for development.", file=sys.stderr)
-            return 1
     blob = pack_container(digest, selected)
     print(f"Container: {len(selected)} records, {len(blob)} bytes, SHA-256 {hashlib.sha256(blob).hexdigest()}")
     if args.dry_run or out is None:
