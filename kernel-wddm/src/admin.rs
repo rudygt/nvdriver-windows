@@ -496,7 +496,13 @@ unsafe fn handle_admin_rm_control_nvos54(
             } else if req.cmd == 0x0000_0202 && psize >= 0x28 {
                 let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
                 if p_name != 0 {
-                    let _ = unsafe { copy_to_user(p_name, b"NVIDIA GeForce RTX 5090\0") };
+                    let identity = if ctx_ptr.is_null() {
+                        None
+                    } else {
+                        unsafe { (*ctx_ptr).adapter.identity }
+                    };
+                    let name = nv_win_core::rmapi::product_name(identity);
+                    let _ = unsafe { copy_to_user(p_name, name) };
                 }
             }
             let _ = unsafe { copy_to_user(req.params, slice) };

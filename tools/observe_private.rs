@@ -410,6 +410,7 @@ pub fn gb202() -> ProbedIdentity {
         arch_family: ArchFamily::Blackwell2,
         gsp_abi: GspAbiVersion::R620,
         gsp_firmware: Some("gsp_ga10x.bin"),
+        pci: Default::default(),
     }
 }
 

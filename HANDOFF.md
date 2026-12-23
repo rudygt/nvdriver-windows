@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 22:20 UTC · GTX 1080 identity replies selected by PCI ID (offline only)
+
+- `ProbedIdentity` now carries the PCI device, subsystem and revision. `rmapi/boards.rs` holds boards with a stock capture, chosen by chip and exact device ID. Only the GTX 1080 (`10de:1b80`) is listed.
+- For that board the RM controls, adapter information and private data now give its name, short name, PCI IDs, BAR1 size, VRAM, bus width and class list. Before, the controls answered as a Tesla P4 and the adapter information and private data as an RTX 5090.
+- Old and new code gave identical replies for 11 other cases (Tesla P4 with and without a PCI header, GTX 1070, 1080 Ti, 1060, V100, RTX 2080 Ti, 3090, 4090, 4070 Ti SUPER, 5090).
+- Still RTX 5090 values for GP104 in the private data: GR and bus tables, the other FB entries (including BAR1 size and RAM type), ZCULL and shader ISA. No stock GP104 private data has been captured.
+- Passed: workspace tests, Clippy, fmt, 303 miniport tests, 23 Windows probe tests, WDDM callback check, PE gate on a cross-built `.sys`. `tools/validate_all.ps1` itself was not run. No kernel module was loaded; Pascal is still refused at StartDevice.
+
 ## 2026-12-23 21:00 UTC · GP104 stock identity recorded on 560.94
 
 - Bare metal, stock 560.94, Windows 10.0.26300. After a reboot the ASUS GTX 1080 (`10de:1b80`, `1043:85aa`) is Code 0 and visible to WDDM. The Code 43 state in the entry below no longer applies.

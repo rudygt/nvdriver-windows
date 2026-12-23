@@ -5,6 +5,7 @@
 mod allocation;
 #[cfg(test)]
 mod allocation_tests;
+mod boards;
 mod capabilities;
 pub mod channel;
 mod classes;
@@ -35,6 +36,7 @@ pub mod cpu;
 pub mod engines;
 pub mod escape_table;
 pub mod gpu_info;
+pub use boards::product_name;
 pub use controls::fill_gr_info_entries;
 
 use crate::gpu::gsp_pointer_controls;
@@ -769,12 +771,7 @@ impl RmServer {
         payload[0x00..0x04].copy_from_slice(&62147u32.to_le_bytes());
         const BRANCH: &[u8] = b"r620_97-3\0";
         payload[0x10..0x10 + BRANCH.len()].copy_from_slice(BRANCH);
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB\0",
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100\0",
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090\0",
-            _ => b"NVIDIA GeForce RTX 5090\0",
-        };
+        let name = product_name(identity);
         let n = name.len().min(64);
         payload[0x50..0x50 + n].copy_from_slice(&name[..n]);
         Ok(())
@@ -1765,13 +1762,14 @@ pub fn fill_umdriver_private_with_inventory(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
 
+    let board = boards::measured(identity);
     let (arch_id, impl_id, rev_id, pci_dev_id) = match identity {
         Some(id) => {
             let dev = match id.arch_family {
                 crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
                 crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
                 crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
-                _ => 0x2b85u32,
+                _ => board.map_or(0x2b85, |board| u32::from(board.device)),
             };
             (
                 id.boot_id.architecture,
@@ -1821,8 +1819,13 @@ pub fn fill_umdriver_private_with_inventory(
             0x0000_cdfa, // ADA_OFA fallback
         ];
         // 0x141958103 uses the same ordered cache as the full reply.
-        if capabilities::gb202(identity) {
-            let status = classes::write_list(classes::GB202, &mut out[0xe9..]);
+        let captured = if capabilities::gb202(identity) {
+            Some(classes::GB202)
+        } else {
+            board.map(|board| board.classes)
+        };
+        if let Some(list) = captured {
+            let status = classes::write_list(list, &mut out[0xe9..]);
             return if status == NvStatus::OK {
                 Ok(())
             } else {
@@ -1878,10 +1881,14 @@ pub fn fill_umdriver_private_with_inventory(
     let gpu_instance = adapter_id.saturating_sub(1).min(31);
     out[UMDRIVERPRIVATE_OFF_ADAPTER_ID..UMDRIVERPRIVATE_OFF_ADAPTER_ID + 4]
         .copy_from_slice(&gpu_instance.to_le_bytes());
+    let subsystem = match identity {
+        Some(id) if board.is_some() => id.pci.subsystem,
+        _ => 0x1761_19da,
+    };
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
-        .copy_from_slice(&0x1761_19dau32.to_le_bytes());
+        .copy_from_slice(&subsystem.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
         .copy_from_slice(&rev_id.to_le_bytes());
     let ven_dev = (pci_dev_id << 16) | 0x10de;
@@ -1952,12 +1959,15 @@ pub fn fill_umdriver_private_with_inventory(
                 Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32 * 1024 * 1024,
-                _ => capabilities::GB202_RAM_KIB,
+                _ => board.map_or(capabilities::GB202_RAM_KIB, |board| board.vram_mib * 1024),
             };
             for i in 0..FB_CACHE_COUNT {
                 let off = FB_CACHE_OFF + i * 8;
                 let idx = i as u32;
-                let val = capabilities::fb_entry(idx, vram_kb);
+                let val = match board {
+                    Some(board) if idx == 0x0b => board.bus_width_bits,
+                    _ => capabilities::fb_entry(idx, vram_kb),
+                };
                 out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
                 out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
             }
@@ -2036,7 +2046,8 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24u64 * 1024 * 1024 * 1024,
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80u64 * 1024 * 1024 * 1024,
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32u64 * 1024 * 1024 * 1024,
-            _ => 32_607u64 * 1024 * 1024, // 32607 MiB matching live RTX 5090 usable VRAM
+            // 32607 MiB matching live RTX 5090 usable VRAM
+            _ => board.map_or(32_607u64 * 1024 * 1024, |board| board.cuda_bytes),
         };
         let sysmem_budget = if single_gb202 && capabilities::gb202(identity) {
             system_aperture_budget(system_memory_bytes).unwrap_or(0)
@@ -2072,7 +2083,7 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
                 &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
             }
-            _ => classes::GB202,
+            _ => board.map_or(classes::GB202, |board| board.classes),
         };
         let status = classes::write_list(classes, &mut out[0xb998..0xbcbc]);
         if status != NvStatus::OK {
@@ -2114,20 +2125,15 @@ pub fn fill_umdriver_private_with_inventory(
         out[0xccec..0xccf0].copy_from_slice(&1u32.to_le_bytes());
         out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
         // UTF-16LE adapter name at `+0xccf8` (`nvdxgdmal64.dll` `0x180003b5a`, max 63 chars).
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB",
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100",
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090",
-            _ => b"NVIDIA GeForce RTX 5090",
-        };
-        for (i, &b) in name.iter().take(63).enumerate() {
+        let name = product_name(identity);
+        for (i, &b) in name.iter().take_while(|&&b| b != 0).take(63).enumerate() {
             let off = 0xccf8 + i * 2;
             out[off] = b;
             out[off + 1] = 0;
         }
         // ASCII chip name at `+0xcd78` (verified against stock 621.01 qai_ump_stock.bin).
-        const CHIP_STR: &[u8] = b"GB202-A\0";
-        out[0xcd78..0xcd78 + CHIP_STR.len()].copy_from_slice(CHIP_STR);
+        let chip = board.map_or(&b"GB202-A\0"[..], |board| board.short_name);
+        out[0xcd78..0xcd78 + chip.len()].copy_from_slice(chip);
     }
     if out.len() >= UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4 {
         out[UMDRIVERPRIVATE_OFF_DRV_VER_621..UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4]
@@ -3793,6 +3799,7 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci: Default::default(),
         };
         let mut out = vec![0x5a; UMDRIVERPRIVATE_SIZE_621];
         for pid in [0xfedc_0014, 0x1234_0014, 4] {
@@ -3829,6 +3836,7 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci: Default::default(),
         };
         let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
         out[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
@@ -3973,6 +3981,7 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci: Default::default(),
         };
 
         // 1. 0x01000001 KMD_ADAPTER_INFO (0xc0 B over D3DKMTEscape)
@@ -4157,6 +4166,7 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci: Default::default(),
         };
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
         let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
@@ -4167,6 +4177,7 @@ mod tests {
             arch_family: ArchFamily::Volta,
             gsp_abi: GspAbiVersion::R580,
             gsp_firmware: None,
+            pci: Default::default(),
         };
 
         // Allocate client via 0x0500002a RM_ALLOC_INLINE
@@ -4536,6 +4547,7 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci: Default::default(),
         };
 
         let mut host = MockGspRpcHost {
@@ -4665,6 +4677,7 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci: Default::default(),
         };
 
         // --- Part 1: nvidia-smi -q / nvmlInit_v2 replay ---
@@ -4794,6 +4807,7 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci: Default::default(),
         };
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
         let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
@@ -4804,6 +4818,7 @@ mod tests {
             arch_family: ArchFamily::Volta,
             gsp_abi: GspAbiVersion::R580,
             gsp_firmware: None,
+            pci: Default::default(),
         };
 
         // 1. D3D12 (nvwgf2umx.dll) / Vulkan (nvoglv64.dll) R620 0xCDF8 handshake
@@ -4928,6 +4943,7 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci: Default::default(),
         });
         assert_eq!(coherent_aperture_bytes(None, 1 << 30), None);
         assert_eq!(coherent_aperture_bytes(identity, 0), None);
@@ -5275,6 +5291,7 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci: Default::default(),
         };
 
         // 1. \\.\NvAdminDevice IOCTL 0x08DE0004 (WDDM mode=1 -> 1 adapter; TCC mode=2 -> 0)
@@ -5465,6 +5482,7 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci: Default::default(),
         };
 
         // 1. UMDRIVERPRIVATE (0xCDF8) Wave 16 CUDA/NVML fields
@@ -5681,6 +5699,7 @@ mod tests {
             arch_family: family,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: None,
+            pci: Default::default(),
         };
         let clocks = |id: Option<ProbedIdentity>| {
             let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];

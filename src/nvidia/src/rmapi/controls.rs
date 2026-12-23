@@ -9,6 +9,7 @@
 //!
 //! All handlers are `#[inline(never)]` to keep kernel stack frames well below 1,024 bytes.
 
+use super::boards;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::ProbedIdentity;
 use nv_win_abi::{NvStatus, DRIVER_VERSION};
@@ -147,6 +148,21 @@ struct ChipSpecs {
 }
 
 fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
+    if let Some(board) = boards::measured(identity) {
+        return ChipSpecs {
+            name: board.name,
+            short_name: board.short_name,
+            pci_device_id: board.device,
+            vram_mb: board.vram_mib,
+            bus_width_bits: board.bus_width_bits,
+            sm_count: board.sm_count,
+            max_threads_per_sm: 2048,
+            cc_major: 6,
+            pcie_gen: 3,
+            pcie_lanes: 16,
+            uses_gsp: false,
+        };
+    }
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     match family {
         ArchFamily::Blackwell2 => ChipSpecs {
@@ -377,6 +393,9 @@ fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> 
     if super::capabilities::gb202(identity) {
         return super::classes::write_list(super::classes::GB202, params);
     }
+    if let Some(board) = boards::measured(identity) {
+        return super::classes::write_list(board.classes, params);
+    }
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
@@ -507,21 +526,33 @@ fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> N
 }
 
 #[inline(never)]
-fn handle_bus_pci_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+fn handle_bus_pci_info(
+    specs: &ChipSpecs,
+    identity: Option<ProbedIdentity>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 16 {
         return NvStatus::INVALID_ARGUMENT;
     }
     let pci_dev_id = (u32::from(specs.pci_device_id) << 16) | 0x10de;
     wr32(params, 0x00, pci_dev_id);
-    wr32(params, 0x04, 0x1761_19da); // subsys
-    wr32(params, 0x08, 0xa1); // rev
+    let (subsystem, revision) = match identity {
+        Some(id) if boards::measured(identity).is_some() => (id.pci.subsystem, id.pci.revision),
+        _ => (0x1761_19da, 0xa1),
+    };
+    wr32(params, 0x04, subsystem);
+    wr32(params, 0x08, u32::from(revision));
     wr32(params, 0x0c, u32::from(specs.pci_device_id)); // pciExtDeviceId (live-verified [O])
     NvStatus::OK
 }
 
 /// Live-verified `[O]` 200-byte `NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO` (`0x2080_1803`, `621.01`).
 #[inline(never)]
-fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+fn handle_bus_pci_bar_info(
+    specs: &ChipSpecs,
+    identity: Option<ProbedIdentity>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 200 {
         return NvStatus::INVALID_ARGUMENT;
     }
@@ -535,7 +566,7 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
         16
     };
     let bar0_bytes = u64::from(bar0_mb) << 20;
-    let bar1_mb = specs.vram_mb;
+    let bar1_mb = boards::measured(identity).map_or(specs.vram_mb, |board| board.bar1_mib);
     let bar1_bytes = u64::from(bar1_mb) << 20;
     let bar2_mb: u32 = 32;
     let bar2_bytes = u64::from(bar2_mb) << 20;
@@ -1002,8 +1033,10 @@ pub(super) fn dispatch_registered(
         }
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),
-        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, params),
-        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO => handle_bus_pci_bar_info(&specs, params),
+        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, identity, params),
+        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO => {
+            handle_bus_pci_bar_info(&specs, identity, params)
+        }
         cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => handle_bus_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO | 0x2080_012f | 0x2080_2a03 => {
             if params.len() < 4 {

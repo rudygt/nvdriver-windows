@@ -55,6 +55,15 @@ pub enum AdapterLifecycle {
     Removed,
 }
 
+/// Board identity from the PCI configuration header. All zero when no header was supplied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PciBoard {
+    pub device: u16,
+    /// Subsystem device in the high half, subsystem vendor in the low half.
+    pub subsystem: u32,
+    pub revision: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbedIdentity {
     pub boot0: u32,
@@ -63,6 +72,7 @@ pub struct ProbedIdentity {
     pub arch_family: ArchFamily,
     pub gsp_abi: GspAbiVersion,
     pub gsp_firmware: Option<&'static str>,
+    pub pci: PciBoard,
 }
 
 /// Core per-GPU adapter state owned by `kernel-wddm`'s WDDM miniport context.
@@ -142,13 +152,22 @@ impl GpuAdapter {
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
         }
 
-        let mut pci_dev_id = 0;
+        let mut pci = PciBoard::default();
         if let Some(header) = header {
             let vendor = u16::from_le_bytes([header[0], header[1]]);
             let device = PciIdentity::from_header(header).device;
             if vendor == hardware::NVIDIA_PCI_VENDOR_ID && device != 0 {
                 hardware::admit_pci_device(vendor, device).ok_or(NvStatus::NOT_SUPPORTED)?;
-                pci_dev_id = device;
+                pci = PciBoard {
+                    device,
+                    subsystem: u32::from_le_bytes([
+                        header[0x2c],
+                        header[0x2d],
+                        header[0x2e],
+                        header[0x2f],
+                    ]),
+                    revision: header[8],
+                };
             }
         }
 
@@ -161,12 +180,13 @@ impl GpuAdapter {
             arch_family,
             gsp_abi: DEFAULT_GSP_ABI,
             gsp_firmware: driver_store_gsp_filename(arch_family),
+            pci,
         };
 
         self.bar0 = bar0;
         self.bar1 = bar1;
         self.bar2 = bar2;
-        self.pci_device_id = pci_dev_id;
+        self.pci_device_id = pci.device;
         self.boot_probe = Some(probe);
         self.identity = Some(identity);
         self.lifecycle = AdapterLifecycle::Started;

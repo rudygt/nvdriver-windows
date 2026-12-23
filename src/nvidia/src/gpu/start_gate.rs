@@ -339,6 +339,8 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(adapter.pci_device_id, 0x1b80);
+            assert_eq!(id.pci.device, 0x1b80);
+            assert_eq!(id.pci.subsystem, subsystem);
             assert_eq!(id.boot_id.chip_id, 0x134);
             assert_eq!(id.arch_family, ArchFamily::Pascal);
             assert_eq!(id.gsp_firmware, None);
